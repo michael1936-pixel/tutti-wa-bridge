@@ -53,7 +53,8 @@ import makeWASocket, {
 import { isOwnParticipant, makeRetryCounter, parseGroupLimit, RETRY_RULES } from './retryGuard.js';
 import { quotedOf } from './quoted.js';
 import { baileysPatched } from './baileysPatch.js';
-import { kindsLine, makeQueryTrace } from './queryTrace.js';
+import { countsAsStuck, kindsLine, makeQueryTrace } from './queryTrace.js';
+import { PICTURE, makePictureGate, readPicture } from './pictureGate.js';
 import {
   parseMode, forgetAsker, forgetAskers, makeRefusedAskers, makeHealer, userOf, makeUndecryptable, makeRetryStats, makeAskerProbe, makePostKeys, makeChangedMembers, forgetEverywhere, makeOwnWatch, makeOwnTrace, guardLidLookup, makeBreather, breathingRepository, setInSlices, waitUntil, makeTtlCache,
 } from './retryMode.js';
@@ -220,7 +221,7 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'query-trace-2026-11-28';
+const BRIDGE_BUILD = 'picture-reads-2026-11-29';
 
 /** How old a held private message may be and still be passed on. */
 const OFFLINE_PRIVATE_MAX_AGE_MS = 30 * 60_000;
@@ -449,6 +450,9 @@ const OWN_TRACE = String(process.env.OWN_TRACE || 'on').toLowerCase() !== 'off';
 function ownTraceOf(s) { return (s.ownTrace = s.ownTrace || makeOwnTrace()); }
 // Which questions to WhatsApp go unanswered (queryTrace.js, 2026-11-28). Counting only.
 function queryTraceOf(s) { return (s.queryTrace = s.queryTrace || makeQueryTrace()); }
+// Picture reads WhatsApp does not answer (pictureGate.js, 2026-11-29): a short wait, no second
+// ask, and a rest from pictures for a number that keeps getting silence.
+function pictureGateOf(s) { return (s.pictureGate = s.pictureGate || makePictureGate()); }
 globalThis.__bridgeQuery = {
   sent: (msgId, node) => { for (const s of sessions.values()) queryTraceOf(s).sent(msgId, node); },
 };
@@ -1353,10 +1357,15 @@ function healthLogger(base, s) {
             // The 15-s timeout of a LID question the guard already gave up on (4 s).
             const lidOnly = QUERY_TIMEOUT.test(msg) && (s.lidTimeoutsOpen || 0) > 0 && Date.now() - (s.lidTimeoutAt || 0) < 20_000;
             if (lidOnly) s.lidTimeoutsOpen -= 1;
-            // What was asked and not answered (queryTrace.js).
-            if (QUERY_TIMEOUT.test(msg)) queryTraceOf(s).timedOut(a.find((x) => x && typeof x === 'object')?.msgId, { spared: lidOnly });
+            // What was asked and not answered (queryTrace.js). An unanswered picture read is
+            // not a sign of a stuck socket (2026-11-29: every restart of 3887 and 5623 since
+            // the trace was ten of those, on a number that heard its groups all along).
+            const timedOutId = QUERY_TIMEOUT.test(msg) ? a.find((x) => x && typeof x === 'object')?.msgId : null;
+            const pictureOnly = QUERY_TIMEOUT.test(msg) && !countsAsStuck(queryTraceOf(s).kindOf(timedOutId));
+            const spared = lidOnly || pictureOnly;
+            if (QUERY_TIMEOUT.test(msg)) queryTraceOf(s).timedOut(timedOutId, { spared });
             else if (SESSION_HEALTH.trouble.test(msg)) noteTrouble(s, troubleIdOf(a));
-            if (QUERY_TIMEOUT.test(msg) && s.health && !lidOnly) {
+            if (QUERY_TIMEOUT.test(msg) && s.health && !spared) {
               const now = Date.now();
               s.health.timeouts = (s.health.timeouts || []).filter((t) => now - t <= STUCK_SOCKET.windowMs);
               s.health.timeouts.push(now);
@@ -3021,10 +3030,14 @@ app.post('/send-reply', async (req, res) => {
 // 2026-11-08). A photo his privacy settings hide from us (or a driver with no
 // photo) comes back as url null — never an error. A LID-era account may only
 // answer by its @lid face, so the PN query is followed by a LID one (from the
-// learned lidToPhone map, else a live onWhatsApp lookup). The caller
-// (supabase wa-profile-pics) caches per phone, so this is called a handful of
-// times a day — never in bursts. `attempts` says what WhatsApp answered to
-// each try, so a wrong null can be told from a real "no photo".
+// learned lidToPhone map, else a live onWhatsApp lookup). `attempts` says what
+// WhatsApp answered to each try, so a wrong null can be told from a real "no photo".
+//
+// 2026-11-29 (pictureGate.js): it IS called in bursts — the app asks every
+// number for each picture, ~45 in half a minute — and WhatsApp leaves some
+// unanswered. A read waits 4 s (the app listens 3.5), silence is ok:false
+// "no_answer" and is not asked again by LID, and a number that keeps getting
+// silence rests from pictures for two minutes (429 "pictures_resting").
 //
 // Body: { session, phone }
 app.post('/profile-pic', async (req, res) => {
@@ -3036,41 +3049,26 @@ app.post('/profile-pic', async (req, res) => {
   if (!s || s.status !== 'connected' || !s.sock) {
     return res.status(409).json({ error: 'session_missing', status: s?.status ?? 'not_started' });
   }
-  const attempts = [];
-  const tryJid = async (jid, type) => {
-    try {
-      const url = await s.sock.profilePictureUrl(jid, type);
-      attempts.push({ jid, type, got: url ? 'url' : 'empty' });
-      return url || null;
-    } catch (e) {
-      attempts.push({ jid, type, err: e?.data ?? e?.output?.statusCode ?? e?.message ?? String(e) });
-      return null;
-    }
-  };
-  try {
-    let url = await tryJid(`${digits}@s.whatsapp.net`, 'image');
-    if (!url) {
+  const out = await readPicture({
+    digits,
+    gate: pictureGateOf(s),
+    ask: (jid) => s.sock.profilePictureUrl(jid, 'image', PICTURE.timeoutMs),
+    findLid: async () => {
       // His LID, as this session learned it from his messages.
-      let lid = null;
       for (const [k, v] of lidToPhone) {
-        if (k.startsWith(`${phone}:`) && String(v?.phone ?? '').replace(/\D/g, '') === digits) { lid = k.slice(phone.length + 1); break; }
+        if (k.startsWith(`${phone}:`) && String(v?.phone ?? '').replace(/\D/g, '') === digits) return { lid: k.slice(phone.length + 1) };
       }
-      if (!lid) {
-        try {
-          const r = await s.sock.onWhatsApp(digits);
-          const hit = Array.isArray(r) ? r[0] : null;
-          lid = (hit && (hit.lid || (String(hit.jid || '').endsWith('@lid') ? hit.jid : null))) || null;
-          if (hit) attempts.push({ onWhatsApp: { exists: hit.exists ?? null, jid: hit.jid ?? null, lid: hit.lid ?? null } });
-        } catch (e) {
-          attempts.push({ onWhatsApp: { err: e?.message || String(e) } });
-        }
+      try {
+        const r = await s.sock.onWhatsApp(digits);
+        const hit = Array.isArray(r) ? r[0] : null;
+        const lid = (hit && (hit.lid || (String(hit.jid || '').endsWith('@lid') ? hit.jid : null))) || null;
+        return { lid, attempt: hit ? { onWhatsApp: { exists: hit.exists ?? null, jid: hit.jid ?? null, lid: hit.lid ?? null } } : null };
+      } catch (e) {
+        return { lid: null, attempt: { onWhatsApp: { err: e?.message || String(e) } } };
       }
-      if (lid) url = await tryJid(String(lid), 'image');
-    }
-    res.json({ ok: true, url: url || null, attempts });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: e?.message || String(e), attempts });
-  }
+    },
+  });
+  res.status(out.code).json(out.body);
 });
 
 // A group's invite link, when this number is one of the group's admins —
@@ -3337,6 +3335,8 @@ export function snapshotOf(phone) {
       ownTrace: s.ownTrace ? { ...s.ownTrace.stats(), on: OWN_TRACE } : { on: OWN_TRACE },
       // Which questions to WhatsApp go unanswered (2026-11-28).
       queries: s.queryTrace ? s.queryTrace.stats() : null,
+      // Picture reads: answered, unanswered, and the rests a silent number takes (2026-11-29).
+      pictures: s.pictureGate ? s.pictureGate.stats() : null,
       undecryptable: { ...undecryptable.totals(), on: stopLoops },
       stats: s.retryStats?.totals() || null,
       lid: s.lidStat ? { ...s.lidStat, remembered: s.lidNone?.size || 0 } : null,

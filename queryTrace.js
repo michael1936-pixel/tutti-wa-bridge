@@ -11,6 +11,11 @@
 // globalThis.__bridgeQuery.sent), and a timeout is given that name; /diag shows the totals,
 // and a stuck-socket restart carries the kinds of its last minute. Pure — no socket, no clock
 // of its own; test/queryTrace.test.js.
+//
+// 2026-11-29 — the first catch: every such restart since was ten unanswered PICTURE reads
+// (pictureGate.js). A picture read WhatsApp does not answer says nothing about the socket, so
+// it is not counted towards a stuck one (countsAsStuck), and a picture question now also says
+// whose it is by (phone / LID) and whether it carried his token.
 
 const tagOf = (n) => (n && typeof n === 'object' && typeof n.tag === 'string' ? n.tag : '');
 const kids = (n) => (Array.isArray(n?.content) ? n.content.filter((c) => tagOf(c)) : []);
@@ -43,13 +48,29 @@ export function kindOfQuery(node) {
   } else if (what === 'key' || what === 'key_fetch') {
     const users = kids(first).length;
     what += users <= 1 ? '' : users <= 5 ? 'x2-5' : users <= 20 ? 'x6-20' : 'x21+';
+  } else if (what === 'picture' && a.xmlns === PICTURE_NS) {
+    // Whose picture it asks by, and with his token or without: WhatsApp is silent to some.
+    const target = String(a.target || '');
+    const by = target.endsWith('@lid') ? '/lid' : target.endsWith('@s.whatsapp.net') ? '/pn' : target.endsWith('@g.us') ? '/group' : '';
+    what += `${kids(node).some((c) => c.tag === 'tctoken') ? '+token' : ''}${by}`;
   }
   return [a.xmlns || tagOf(node) || '?', a.type || '', what, whereOf(a.to)].filter(Boolean).join(':');
+}
+
+const PICTURE_NS = 'w:profile:picture';
+
+/**
+ * Does an unanswered question of this kind say the socket may be stuck? A picture read does
+ * not: WhatsApp leaves some unanswered on a socket that hears and answers everything else.
+ */
+export function countsAsStuck(kind) {
+  return !String(kind || '').startsWith(`${PICTURE_NS}:`);
 }
 
 /**
  * The trace of one number.
  *   sent(id, node)      — a question left
+ *   kindOf(id)          — the kind of an open question ("unknown" for an id never seen)
  *   timedOut(id, opts)  — Baileys gave up on it; → its kind ("unknown" for an id never seen)
  *   recentKinds(ms)     — the kinds that timed out in the last ms, with how many
  *   stats()             — for /diag
@@ -81,7 +102,10 @@ export function makeQueryTrace({ max = 3000, keepMs = 120_000, lastMax = 40, now
       open.set(String(id), { kind, at: t });
       prune(t);
     },
-    /** opts.spared — a timeout the stuck-socket rule does not count (a LID question already given up on). */
+    kindOf(id) {
+      return (id == null ? null : open.get(String(id)))?.kind || 'unknown';
+    },
+    /** opts.spared — a timeout the stuck-socket rule does not count (a LID question already given up on, a picture read). */
     timedOut(id, opts = {}) {
       const t = now();
       const e = id == null ? null : open.get(String(id));

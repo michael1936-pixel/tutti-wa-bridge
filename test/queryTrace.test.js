@@ -119,12 +119,13 @@ test('a Baileys whose line moved: nothing is written, and it says so', () => {
 test('the wiring: named when it leaves, counted when it times out, carried by the restart, shown in /diag', () => {
   const session = readFileSync(new URL('../session.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert.ok(session.includes('sent: (msgId, node) => { for (const s of sessions.values()) queryTraceOf(s).sent(msgId, node); },'));
-  assert.ok(session.includes("if (QUERY_TIMEOUT.test(msg)) queryTraceOf(s).timedOut(a.find((x) => x && typeof x === 'object')?.msgId, { spared: lidOnly });"));
+  // 2026-11-29: a picture read is spared too (test/pictureGate.test.js).
+  assert.ok(session.includes('if (QUERY_TIMEOUT.test(msg)) queryTraceOf(s).timedOut(timedOutId, { spared });'));
   assert.ok(session.includes("emitEvent('session_stuck_restart', { phone: s.phone, timeouts: s.health.timeouts.length, kinds: kindsLine(kinds), hears });"));
   assert.ok(session.includes('queries: s.queryTrace ? s.queryTrace.stats() : null,'));
   const server = readFileSync(new URL('../server.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert.ok(server.includes('QUERY_PATCH = applyQueryTracePatch(__dirname);'));
   assert.ok(server.includes('baileys_query_trace: QUERY_PATCH.state,'));
-  // The restart rule itself is as it was: this only counts.
+  // The restart rule itself is as it was.
   assert.ok(session.includes('const STUCK_SOCKET = { windowMs: 60_000, timeouts: 2, minGapMs: 5 * 60_000, quietMs: 45_000, floodTimeouts: 10 };'));
 });
