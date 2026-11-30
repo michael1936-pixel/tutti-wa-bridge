@@ -55,6 +55,7 @@ import { quotedOf } from './quoted.js';
 import { baileysPatched } from './baileysPatch.js';
 import { countsAsStuck, kindsLine, makeQueryTrace } from './queryTrace.js';
 import { PICTURE, makePictureGate, readPicture } from './pictureGate.js';
+import { hasMembers, makeAloneReader, withKeptMembers } from './sendGroups.js';
 import {
   parseMode, forgetAsker, forgetAskers, makeRefusedAskers, makeHealer, userOf, makeUndecryptable, makeRetryStats, makeAskerProbe, makePostKeys, makeChangedMembers, forgetEverywhere, makeOwnWatch, makeOwnTrace, guardLidLookup, makeBreather, breathingRepository, setInSlices, waitUntil, makeTtlCache,
 } from './retryMode.js';
@@ -221,7 +222,7 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'picture-reads-2026-11-29';
+const BRIDGE_BUILD = 'empty-big-groups-2026-11-30';
 
 /** How old a held private message may be and still be passed on. */
 const OFFLINE_PRIVATE_MAX_AGE_MS = 30 * 60_000;
@@ -1144,11 +1145,33 @@ function keysOf(keys, isLive, phone) {
 // in the middle and up to 5.5 s; Michael: «מרגיש שיש השהייה עד שזה יוצא»).
 const SEND_GROUPS = { ttlMs: 10 * 60_000, staleMs: 60 * 60_000, fetchTimeoutMs: 15_000 };
 
+// A group handed over without members (the big ones) is not kept empty (sendGroups.js,
+// 2026-11-30): it gets the members kept for it, or is read alone on its next post.
 function keepSendGroups(s, all) {
-  s.sendGroups = { at: Date.now(), map: new Map(Object.entries(all || {})) };
+  const { map, empty, filled } = withKeptMembers(all, s.memberCache, { ttlMs: MEMBERS_FILL.ttlMs });
+  s.sendGroups = { at: Date.now(), map };
+  s.sendGroupsStat = { ...(s.sendGroupsStat || {}), groups: map.size, empty, filled };
+}
+
+// The members of a group the cache holds without any: asked for alone, once, and kept.
+async function sendGroupAlone(s, jid, g) {
+  if (hasMembers(g) || !g || !s.sock) return g;
+  const stat = (s.sendGroupsStat = s.sendGroupsStat || {});
+  stat.posts_empty = (stat.posts_empty || 0) + 1;
+  const sock = s.sock;
+  const meta = await (s.aloneReader = s.aloneReader || makeAloneReader({ timeoutMs: MEMBERS_FILL.timeoutMs })).read(jid, (j) => sock.groupMetadata(j));
+  // No answer: Baileys asks for this group itself, as for a group that is not in the list.
+  if (!meta) return undefined;
+  (s.memberCache = s.memberCache || new Map()).set(jid, { participants: meta.participants, addressingMode: meta.addressingMode, at: Date.now() });
+  if (s.sendGroups?.map.has(jid)) s.sendGroups.map.set(jid, meta);
+  return meta;
 }
 
 async function sendGroupMeta(s, jid) {
+  return sendGroupAlone(s, jid, await sendGroupListed(s, jid));
+}
+
+async function sendGroupListed(s, jid) {
   const c = s.sendGroups;
   if (c && Date.now() - c.at < SEND_GROUPS.ttlMs) return c.map.get(jid);
   if (!s.sendGroupsLoading && s.sock) {
@@ -1168,7 +1191,9 @@ async function sendGroupMeta(s, jid) {
 }
 
 function dropSendGroup(s, jid) {
-  if (jid) s.sendGroups?.map.delete(jid);
+  if (!jid) return;
+  s.sendGroups?.map.delete(jid);
+  s.memberCache?.delete(jid); // its kept members are no longer its members
 }
 
 // ---- Members of groups handed over without them (2026-11-10) -----------------
@@ -3147,10 +3172,11 @@ app.get('/groups', async (req, res) => {
   }
   try {
     const all = await s.sock.groupFetchAllParticipating();
-    keepSendGroups(s, all);
     const includeParticipants = String(req.query.include || '').includes('participants');
     // Groups handed over without members: asked for alone (fillMissingMembers).
     const fill = includeParticipants ? await fillMissingMembers(s, all) : { filled: 0, missing: 0 };
+    // After the fill, so the members it read serve the sends too.
+    keepSendGroups(s, all);
     let totalWithParticipants = 0;
     let sampleParticipantId = null;
     // Digits-only form of the session phone for admin matching below.
@@ -3335,6 +3361,8 @@ export function snapshotOf(phone) {
       ownTrace: s.ownTrace ? { ...s.ownTrace.stats(), on: OWN_TRACE } : { on: OWN_TRACE },
       // Which questions to WhatsApp go unanswered (2026-11-28).
       queries: s.queryTrace ? s.queryTrace.stats() : null,
+      // Groups handed over without members: given kept ones, or read alone on a post (2026-11-30).
+      sendGroups: { ...(s.sendGroupsStat || {}), alone: s.aloneReader ? s.aloneReader.stats() : null },
       // Picture reads: answered, unanswered, and the rests a silent number takes (2026-11-29).
       pictures: s.pictureGate ? s.pictureGate.stats() : null,
       undecryptable: { ...undecryptable.totals(), on: stopLoops },
