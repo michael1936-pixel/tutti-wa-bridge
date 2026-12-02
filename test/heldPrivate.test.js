@@ -44,3 +44,13 @@ test('status: only status@broadcast is a status, and the door acks it plainly', 
   assert.equal(globalThis.__bridgeStatus.plainAck('status@broadcast'), true);
   assert.equal(globalThis.__bridgeStatus.plainAck('120363000000000001@g.us'), false);
 });
+
+test('status stanza: a held <status> (tag status, not message) gets the ack WhatsApp waits for', () => {
+  const node = { tag: 'status', attrs: { from: 'status@broadcast', id: 'AC1B93061E7604C94FEEE4D7CB103D5C', type: 'media', offline: '3', participant: '10000000000001@lid' }, content: [] };
+  assert.deepEqual(session.statusAckOf(node), {
+    tag: 'ack',
+    attrs: { id: 'AC1B93061E7604C94FEEE4D7CB103D5C', to: 'status@broadcast', class: 'status', participant: '10000000000001@lid', type: 'media' },
+  });
+  assert.equal(session.statusAckOf({ tag: 'message', attrs: { from: 'status@broadcast', id: 'X' } }), null);
+  assert.equal(session.statusAckOf({ tag: 'status', attrs: { from: 'status@broadcast' } }), null);
+});

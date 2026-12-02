@@ -1643,8 +1643,42 @@ function traceConnectFrames(s, sock) {
   setTimeout(() => {
 
     if (s.sock !== sock) return;
-    logger.info({ phone: s.phone, counts, last, heard: s.inboundEvents || 0, statusIgnored: s.statusIgnored || 0 }, 'connect_frames_summary');
+    logger.info({ phone: s.phone, counts, last, heard: s.inboundEvents || 0, statusIgnored: s.statusIgnored || 0, statusAcked: s.statusAcked || 0 }, 'connect_frames_summary');
   }, CONNECT_TRACE.windowMs).unref?.();
+}
+
+// ---- <status> stanzas are acknowledged (2026-12-02, the root) ------------------------
+// The connect trace of 19:37 UTC: right after the connect WhatsApp handed over 105
+// held stanzas whose TAG is "status" (from status@broadcast, type media/text) — not
+// <message>. Baileys 7.0.0-rc13 has no handler for that tag (only message, receipt,
+// notification, call), so none was ever acknowledged: WhatsApp held everything behind
+// them — the number heard nothing — until it ended the stream ~50 minutes later with
+// <ack class="status" …> as the reason, and the next connect began with the same
+// statuses. Each is now answered with the ack it waits for (class "status"); its
+// content is never read. STATUS_IGNORE=off: as before.
+export function statusAckOf(node) {
+  const a = node?.attrs;
+  if (node?.tag !== 'status' || !a?.id || !a.from) return null;
+  const attrs = { id: a.id, to: a.from, class: 'status' };
+  if (a.participant) attrs.participant = a.participant;
+  if (a.recipient) attrs.recipient = a.recipient;
+  if (a.type) attrs.type = a.type;
+  return { tag: 'ack', attrs };
+}
+function ackStatusStanzas(s, sock) {
+  if (!STATUS_IGNORE) return;
+  try {
+    sock.ws.on('CB:status', (node) => {
+      const ack = statusAckOf(node);
+      if (!ack) return;
+      s.statusAcked = (s.statusAcked || 0) + 1;
+      Promise.resolve()
+        .then(() => sock.sendNode(ack))
+        .catch((err) => logger.warn({ phone: s.phone, id: ack.attrs.id, err: err?.message }, 'status_ack_failed'));
+    });
+  } catch (err) {
+    logger.error({ phone: s.phone, err: err?.message }, 'status_ack_hook_failed');
+  }
 }
 
 /**
@@ -1797,6 +1831,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
   s.sock = sock;
   s.pairingReady = false;
   traceConnectFrames(s, sock);
+  ackStatusStanzas(s, sock);
   // A new socket starts its health anew — but remembers when a stuck one was
   // last ended, so a stuck number is restarted at most once a minute.
   s.health = {
@@ -3458,6 +3493,7 @@ export function snapshotOf(phone) {
     lastInboundEventAt: s.lastInboundEventAt || 0,
     // Statuses (stories) acknowledged at the door, unread (2026-12-02).
     statusIgnored: s.statusIgnored || 0,
+    statusAcked: s.statusAcked || 0,
     socketSince: h?.since || 0,
     timeouts1m: (h?.timeouts || []).filter((t) => now - t <= STUCK_SOCKET.windowMs).length,
     stuckRestartAt: h?.stuckRestartAt || 0,
