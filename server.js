@@ -26,7 +26,7 @@
 // New (all optional): BRIDGE_ISOLATION, WATCHDOG_WEBHOOK_URL,
 // WATCHDOG_RESTART_GAP_MIN, WATCHDOG_SILENCE_MIN, WATCHDOG_SILENCE_OTHERS_MIN,
 // WATCHDOG_HEARTBEAT_TIMEOUT_SEC, WATCHDOG_LAG_MS, WATCHDOG_LAG_SUSTAIN_SEC,
-// WATCHDOG_SILENCE_OFF.
+// WATCHDOG_SILENCE_OFF, SIGNAL_LOG_FILTER (off: libsignal prints to the console as before).
 // =============================================================================
 
 import express from 'express';
@@ -50,6 +50,7 @@ import { applyBaileysPatch, applyQueryTracePatch, applyStatusAckPatch } from './
 import { parseMode } from './retryMode.js';
 import { parseGroupLimit } from './retryGuard.js';
 import { makeFeedPacker, feedPosters, feedUrls } from './feedPack.js';
+import { installSignalConsoleFilter, signalFilterOn } from './signalNoise.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -788,6 +789,10 @@ async function main() {
   STATUS_PATCH = applyStatusAckPatch(__dirname);
   logger[STATUS_PATCH.state === 'applied' || STATUS_PATCH.state === 'already' ? 'info' : 'warn'](STATUS_PATCH, 'baileys_status_ack');
   if (!ISOLATED) {
+    // libsignal runs in this process then: its console lines are counted here (signalNoise.js).
+    if (signalFilterOn()) {
+      installSignalConsoleFilter({ onSummary: (s) => logger.warn(s, 'libsignal_console') });
+    }
     local = await import('./session.js');
     BRIDGE_BUILD = local.BRIDGE_BUILD;
     BAILEYS_PKG_VERSION = local.BAILEYS_PKG_VERSION;

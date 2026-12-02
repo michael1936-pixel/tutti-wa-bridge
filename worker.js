@@ -35,6 +35,7 @@ import {
   onSessionEvent,
   logger,
 } from './session.js';
+import { installSignalConsoleFilter, signalFilterOn } from './signalNoise.js';
 
 const PHONE = String(process.env.BRIDGE_WORKER_PHONE || '').replace(/\D/g, '');
 const HEARTBEAT_MS = 5_000;
@@ -44,6 +45,14 @@ if (!PHONE || typeof process.send !== 'function') {
   console.error('worker.js: started without BRIDGE_WORKER_PHONE / IPC channel');
   process.exit(2);
 }
+
+// libsignal's console lines (session records, private keys included, and a Bad MAC stack per
+// message it cannot read) are counted, not printed: one line a minute (signalNoise.js).
+const SIGNAL_FILTER = signalFilterOn()
+  ? installSignalConsoleFilter({
+    onSummary: (s) => logger.warn({ phone: PHONE, ...s }, 'libsignal_console'),
+  })
+  : null;
 
 const send = (msg) => {
   try {
@@ -99,6 +108,7 @@ async function endProcess(why, code = 0) {
   if (ending) return;
   ending = true;
   logger.info({ phone: PHONE, why }, 'worker_ending');
+  SIGNAL_FILTER?.flush();
   const hard = setTimeout(() => process.exit(code), 3_000);
   hard.unref?.();
   try { await shutdownSessions(); } catch (_) { /* exit anyway */ }
