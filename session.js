@@ -1602,6 +1602,51 @@ setInterval(() => {
   }
 }, 60_000).unref?.();
 
+// ---- What WhatsApp hands over after a connect (2026-12-02) ---------------------------
+// After a reconnect 058-711-5623 sometimes hears nothing for an hour (and the status
+// ack did not change it: deaf right after the deploy of 19:26 UTC too). Every reconnect
+// says "Buffer timeout reached" — the "<ib><offline>" that ends WhatsApp's held batch
+// does not come within 30 s, healthy or not. What does come, stanza by stanza, says
+// where it stops: the first CONNECT_TRACE.lines stanzas of each socket are logged
+// (connect_frame: tag, from, type, offline, first child; never content), every <ib>
+// and <stream:error> always, and a count by kind after CONNECT_TRACE.windowMs.
+const CONNECT_TRACE = { windowMs: 120_000, lines: 250 };
+function frameLine(node) {
+  const a = node?.attrs || {};
+  const kids = Array.isArray(node?.content) ? node.content.map((c) => c?.tag).filter(Boolean).slice(0, 3).join(',') : null;
+  return { tag: node?.tag, from: a.from || null, type: a.type || null, id: a.id || null, offline: a.offline ?? null, category: a.category || null, cls: a.class || null, kids };
+}
+function traceConnectFrames(s, sock) {
+  if (String(process.env.CONNECT_TRACE || '').toLowerCase() === 'off') return;
+  const t0 = Date.now();
+  let lines = 0;
+  const counts = {};
+  let last = null;
+  const onFrame = (node) => {
+    try {
+      if (!node || typeof node !== 'object' || !node.tag) return;
+      const f = frameLine(node);
+      const inWindow = Date.now() - t0 < CONNECT_TRACE.windowMs;
+      if (f.tag === 'ib' || f.tag === 'stream:error' || f.tag === 'failure') {
+        logger.info({ phone: s.phone, atMs: Date.now() - t0, ...f }, 'connect_frame');
+        return;
+      }
+      if (!inWindow) return;
+      const kind = `${f.tag}${f.offline != null ? ':offline' : ''}${f.from === 'status@broadcast' ? ':status' : ''}`;
+      counts[kind] = (counts[kind] || 0) + 1;
+      last = { atMs: Date.now() - t0, ...f };
+      if (f.tag === 'iq' || f.tag === 'ack') return; // answers to our own asks: counted only
+      if (lines++ < CONNECT_TRACE.lines) logger.info({ phone: s.phone, atMs: last.atMs, ...f }, 'connect_frame');
+    } catch (_) { /* a trace only */ }
+  };
+  try { sock.ws.on('frame', onFrame); } catch (_) { return; }
+  setTimeout(() => {
+
+    if (s.sock !== sock) return;
+    logger.info({ phone: s.phone, counts, last, heard: s.inboundEvents || 0, statusIgnored: s.statusIgnored || 0 }, 'connect_frames_summary');
+  }, CONNECT_TRACE.windowMs).unref?.();
+}
+
 /**
  * Build a fresh Baileys socket for the phone. Does NOT request the pairing
  * code — that is done by `pair()` once the socket signals readiness.
@@ -1751,6 +1796,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
 
   s.sock = sock;
   s.pairingReady = false;
+  traceConnectFrames(s, sock);
   // A new socket starts its health anew — but remembers when a stuck one was
   // last ended, so a stuck number is restarted at most once a minute.
   s.health = {
