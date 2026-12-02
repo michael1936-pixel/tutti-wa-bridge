@@ -1,0 +1,46 @@
+// npm test (node --test test/*.test.js)  — held private messages and statuses (2026-12-02); no WhatsApp.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import os from 'os';
+import path from 'path';
+import fs from 'fs';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-test-'));
+process.env.AUTH_DIR = dir;
+process.env.LOG_LEVEL = 'silent';
+const session = await import('../session.js');
+
+const MIN = 60_000;
+const msg = (jid, ageMs, now, extra = {}) => ({
+  key: { remoteJid: jid, id: 'X', fromMe: false, ...extra },
+  messageTimestamp: Math.round((now - ageMs) / 1000),
+});
+
+test('held: the two requests of 17:12/17:13, held ~55 minutes, are passed on now', () => {
+  const now = Date.UTC(2026, 11, 2, 18, 8);
+  assert.equal(session.heldPrivateVerdict(msg('972500000011@s.whatsapp.net', 56 * MIN, now), now), 'pass');
+  assert.equal(session.heldPrivateVerdict(msg('10000000000001@lid', 55 * MIN, now), now), 'pass');
+  // within six hours, not beyond
+  assert.equal(session.heldPrivateVerdict(msg('972500000011@s.whatsapp.net', 5.9 * 60 * MIN, now), now), 'pass');
+  assert.equal(session.heldPrivateVerdict(msg('972500000011@s.whatsapp.net', 6.1 * 60 * MIN, now), now), 'too_old');
+});
+
+test('held: groups, statuses, our own and timeless messages are not private requests', () => {
+  const now = Date.now();
+  assert.equal(session.heldPrivateVerdict(msg('120363000000000001@g.us', MIN, now), now), 'not_private');
+  assert.equal(session.heldPrivateVerdict(msg('status@broadcast', MIN, now), now), 'not_private');
+  assert.equal(session.heldPrivateVerdict(msg('972500000011@s.whatsapp.net', MIN, now, { fromMe: true }), now), 'not_private');
+  assert.equal(session.heldPrivateVerdict({ key: { remoteJid: '972500000011@s.whatsapp.net' } }, now), 'no_time');
+  // a protobuf Long, as Baileys sometimes gives it
+  const long = { key: { remoteJid: '972500000011@s.whatsapp.net' }, messageTimestamp: { toNumber: () => Math.round((now - MIN) / 1000) } };
+  assert.equal(session.heldPrivateVerdict(long, now), 'pass');
+});
+
+test('status: only status@broadcast is a status, and the door acks it plainly', () => {
+  assert.equal(session.isStatusJid('status@broadcast'), true);
+  assert.equal(session.isStatusJid('972500000011@s.whatsapp.net'), false);
+  assert.equal(session.isStatusJid('120363000000000001@g.us'), false);
+  assert.equal(session.isStatusJid(undefined), false);
+  assert.equal(globalThis.__bridgeStatus.plainAck('status@broadcast'), true);
+  assert.equal(globalThis.__bridgeStatus.plainAck('120363000000000001@g.us'), false);
+});

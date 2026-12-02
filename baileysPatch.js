@@ -259,6 +259,59 @@ export function applyQueryTracePatch(root = HERE) {
   }
 }
 
+// ---- Statuses (stories) are acknowledged at the door (2026-12-02) ------------------
+// Every ~50 minutes, all day, on every number: "Stream Errored (ack)" with
+// <ack class="status" type="media|text" id=…> — WhatsApp ending the stream over a
+// status (a contact's story) it handed over and never got acknowledged. The same id
+// came back after the reconnect and ended the next stream too (12:48 and 13:38 UTC).
+// While one hung, the number heard NOTHING: 058-711-5623 from 15:21 to 18:02 UTC,
+// three stream errors, "Buffer timeout reached" 30 s after each reconnect (one
+// message's handling never ended, every other message waited behind it), and our own
+// socket restart (17:11) only got the same status again. The bridge never wanted
+// statuses (forwardInbound drops them); now session.js names status@broadcast in
+// Baileys' shouldIgnoreJid, so a status is acknowledged before it is decrypted,
+// queued or locked on. Stock Baileys answers an ignored message with an error (nack
+// 500 — "unhandled", which WhatsApp may hand over again); this line makes it a plain
+// ack for what the bridge says (globalThis.__bridgeStatus.plainAck). Its own mark: a
+// miss here leaves the nack, still an answer, and touches nothing else.
+export const STATUS_MARK = 'bridge-patch:status-ack';
+export const STATUS_EDITS = {
+  [RECV]: [
+    {
+      name: 'ignored_status_plain_ack',
+      find: /await sendMessageAck\(node, type === 'message' \? NACK_REASONS\.UnhandledError : undefined\);/g,
+      put: [
+        `let bridgePlainAck = false; /* ${STATUS_MARK} */`,
+        '            try {',
+        "                bridgePlainAck = type === 'message' && !!globalThis.__bridgeStatus?.plainAck?.(ignoreJid);",
+        '            }',
+        '            catch (_) {',
+        '                bridgePlainAck = false;',
+        '            }',
+        "            await sendMessageAck(node, type === 'message' && !bridgePlainAck ? NACK_REASONS.UnhandledError : undefined);",
+      ].join('\n'),
+    },
+  ],
+};
+
+/** The statuses' plain ack in the installed Baileys. Never throws; never touches the other patches. */
+export function applyStatusAckPatch(root = HERE) {
+  try {
+    const dir = path.join(root, 'node_modules', 'baileys');
+    const version = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version;
+    if (version !== PATCH_VERSION) return { state: 'version', version };
+    const target = path.join(dir, RECV);
+    const r = patchSource(fs.readFileSync(target, 'utf8'), STATUS_EDITS[RECV], STATUS_MARK);
+    if (r.state !== 'applied') return { state: r.state, ...(r.edit ? { edit: r.edit, hits: r.hits } : {}) };
+    const tmp = `${target}.bridge-status.tmp`;
+    fs.writeFileSync(tmp, r.out, 'utf8');
+    fs.renameSync(tmp, target);
+    return { state: 'applied' };
+  } catch (err) {
+    return { state: 'error', error: err?.message || String(err) };
+  }
+}
+
 /** Is the installed Baileys patched? (read by session.js at load) */
 export function baileysPatched(root = HERE) {
   try {

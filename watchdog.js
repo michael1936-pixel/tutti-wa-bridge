@@ -209,6 +209,16 @@ export const SILENCE_DEFAULTS = {
    */
   expectMin: 15,
   maxSilenceMs: 60 * 60_000,
+  /**
+   * A number with no other station number beside it (a shard of one: 058-711-5623
+   * on "b") has nobody to be compared with, and "another number must hear" kept it
+   * from ever being restarted: on 2026-12-02 it heard NOTHING from 15:21 to 18:02
+   * UTC. Alone, it is judged by its own pace: a busy number (soloBaselineMin in the
+   * hours before) that hears nothing for soloSilenceMs, or for the time it usually
+   * takes it to hear expectMin messages, is restarted.
+   */
+  soloSilenceMs: 5 * 60_000,
+  soloBaselineMin: 300,
 };
 
 /**
@@ -224,24 +234,26 @@ export function silenceVerdict(phone, nums, now, cfg = SILENCE_DEFAULTS) {
   const me = nums.find((n) => n.phone === phone);
   const snap = me?.snap;
   if (!snap || snap.status !== 'connected' || snap.purpose) return { restart: false, reason: 'not_watched' };
-  if (!(now - (snap.socketSince || now) >= cfg.silenceMs)) return { restart: false, reason: 'socket_young' };
+  // Other connected station numbers to compare with — none: the number is alone.
+  const others = nums.filter((n) => n.phone !== phone && n.snap && n.snap.status === 'connected' && !n.snap.purpose && n.series);
+  const solo = !others.length && !!cfg.soloSilenceMs;
+  const floorMs = solo ? cfg.soloSilenceMs : cfg.silenceMs;
+  if (!(now - (snap.socketSince || now) >= floorMs)) return { restart: false, reason: 'socket_young' };
   const quietMs = now - Math.max(snap.lastInboundEventAt || 0, snap.socketSince || 0);
-  if (quietMs < cfg.silenceMs) return { restart: false, reason: 'hearing', quietMs };
-  const baseline = me.series ? me.series.between(now - cfg.baselineMs, now - cfg.silenceMs) : 0;
-  if (baseline < cfg.baselineMin) return { restart: false, reason: 'quiet_number', quietMs, baseline };
+  if (quietMs < floorMs) return { restart: false, reason: 'hearing', quietMs };
+  const baseline = me.series ? me.series.between(now - cfg.baselineMs, now - floorMs) : 0;
+  if (baseline < (solo ? cfg.soloBaselineMin : cfg.baselineMin)) return { restart: false, reason: 'quiet_number', quietMs, baseline, solo };
   // Its own pace: the quiet must last as long as it usually takes it to hear expectMin messages.
-  const spanMs = Math.max(60_000, Math.min(cfg.baselineMs, me.series.spanMs(now)) - cfg.silenceMs);
+  const spanMs = Math.max(60_000, Math.min(cfg.baselineMs, me.series.spanMs(now)) - floorMs);
   const needMs = cfg.expectMin
-    ? Math.min(cfg.maxSilenceMs || Infinity, Math.max(cfg.silenceMs, Math.round((cfg.expectMin * spanMs) / baseline)))
-    : cfg.silenceMs;
-  if (quietMs < needMs) return { restart: false, reason: 'quiet_for_its_pace', quietMs, baseline, needMs };
+    ? Math.min(cfg.maxSilenceMs || Infinity, Math.max(floorMs, Math.round((cfg.expectMin * spanMs) / baseline)))
+    : floorMs;
+  if (quietMs < needMs) return { restart: false, reason: 'quiet_for_its_pace', quietMs, baseline, needMs, solo };
+  if (solo) return { restart: true, reason: 'inbound_silence', quietMs, othersHeard: null, baseline, needMs, solo };
   let othersHeard = 0;
-  for (const n of nums) {
-    if (n.phone === phone || !n.snap || n.snap.status !== 'connected' || n.snap.purpose || !n.series) continue;
-    othersHeard = Math.max(othersHeard, n.series.between(now - cfg.silenceMs, now));
-  }
+  for (const n of others) othersHeard = Math.max(othersHeard, n.series.between(now - cfg.silenceMs, now));
   if (othersHeard < cfg.othersMin) return { restart: false, reason: 'all_quiet', quietMs, othersHeard };
-  return { restart: true, reason: 'inbound_silence', quietMs, othersHeard, baseline, needMs };
+  return { restart: true, reason: 'inbound_silence', quietMs, othersHeard, baseline, needMs, solo };
 }
 
 /** A number's process that has not reported for `timeoutMs` is wedged (its event loop does not run). */

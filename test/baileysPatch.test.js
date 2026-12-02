@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { EDITS, PATCH_MARK, PATCH_VERSION, patchAll, patchSource } from '../baileysPatch.js';
+import { EDITS, PATCH_MARK, PATCH_VERSION, STATUS_EDITS, STATUS_MARK, patchAll, patchSource } from '../baileysPatch.js';
 
 // The installed Baileys, as npm put it there (the tests never write to it).
 const dir = new URL('../node_modules/baileys/', import.meta.url);
@@ -195,4 +195,41 @@ test('a message that did not decrypt: the phone is asked after the bridge\'s wai
   }
   assert.ok(files[RETRY].includes('delay = (globalThis.__bridgeRetry?.phoneDelayMs ?? PHONE_REQUEST_DELAY)'));
   assert.ok(files[RECV].includes('await delay(globalThis.__bridgeRetry?.placeholderDelayMs ?? 2000);'));
+});
+
+// ---- Statuses acknowledged at the door (2026-12-02) ---------------------------------
+
+test('status ack: finds its line once in stock and in retry-patched Baileys, and only once', () => {
+  const plain = patchSource(stock(RECV), STATUS_EDITS[RECV], STATUS_MARK);
+  assert.equal(plain.state, 'applied', JSON.stringify(plain));
+  const retried = patchSource(patchAll(stock).files[RECV], STATUS_EDITS[RECV], STATUS_MARK);
+  assert.equal(retried.state, 'applied');
+  assert.equal(patchSource(retried.out, STATUS_EDITS[RECV], STATUS_MARK).state, 'already');
+  // and the retry patch still finds its own places after it (either order)
+  assert.equal(patchSource(plain.out, EDITS[RECV]).state, 'applied');
+});
+
+test('status ack: an ignored status gets a plain ack, any other ignored message the stock nack', async () => {
+  const line = STATUS_EDITS[RECV][0].put;
+  const door = new Function('type', 'ignoreJid', 'node', 'sendMessageAck', 'NACK_REASONS', `return (async () => { ${line} })();`);
+  const NACK_REASONS = { UnhandledError: 500 };
+  const run = async (type, jid) => {
+    const sent = [];
+    await door(type, jid, { tag: type }, async (_n, code) => { sent.push(code); }, NACK_REASONS);
+    return sent;
+  };
+  const prev = globalThis.__bridgeStatus;
+  try {
+    globalThis.__bridgeStatus = { plainAck: (jid) => jid === 'status@broadcast' };
+    assert.deepEqual(await run('message', 'status@broadcast'), [undefined]);
+    assert.deepEqual(await run('message', '120363000000000001@g.us'), [500]);
+    assert.deepEqual(await run('receipt', 'status@broadcast'), [undefined]);
+    // the bridge says nothing (or throws): stock behaviour
+    globalThis.__bridgeStatus = undefined;
+    assert.deepEqual(await run('message', 'status@broadcast'), [500]);
+    globalThis.__bridgeStatus = { plainAck: () => { throw new Error('x'); } };
+    assert.deepEqual(await run('message', 'status@broadcast'), [500]);
+  } finally {
+    globalThis.__bridgeStatus = prev;
+  }
 });

@@ -222,25 +222,44 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'empty-big-groups-2026-11-30';
+const BRIDGE_BUILD = 'status-ack-2026-12-02';
 
-/** How old a held private message may be and still be passed on. */
-const OFFLINE_PRIVATE_MAX_AGE_MS = 30 * 60_000;
+/**
+ * How old a held private message may be and still be passed on. 30 minutes until
+ * 2026-12-02: 058-711-5623 was deaf 17:01–18:02 UTC, and two ride requests of 17:12
+ * and 17:13 came at 18:08 as held ('append'), ~55 minutes old — dropped without a
+ * line. Now six hours (OFFLINE_PRIVATE_MAX_AGE_MIN); the server gets the message's
+ * own time and how long it was held, and decides; an older one is logged.
+ */
+const OFFLINE_PRIVATE_MAX_AGE_MS = (Number(process.env.OFFLINE_PRIVATE_MAX_AGE_MIN) > 0
+  ? Number(process.env.OFFLINE_PRIVATE_MAX_AGE_MIN) : 6 * 60) * 60_000;
+
+/** status@broadcast — contacts' statuses (stories); the bridge never wants them. */
+export function isStatusJid(jid) {
+  return typeof jid === 'string' && (jid === 'status@broadcast' || jid.startsWith('status@'));
+}
+const STATUS_IGNORE = String(process.env.STATUS_IGNORE || '').toLowerCase() !== 'off';
+// Baileys' door (baileysPatch.js STATUS_EDITS): an ignored status gets a plain ack, not a nack.
+globalThis.__bridgeStatus = { plainAck: (jid) => STATUS_IGNORE && isStatusJid(jid) };
 
 /** A message's own time, in ms (Baileys gives a number or a protobuf Long). */
-function messageTimeMs(m) {
+export function messageTimeMs(m) {
   const t = m?.messageTimestamp;
   const sec = t && typeof t === 'object' && typeof t.toNumber === 'function' ? t.toNumber() : Number(t || 0);
   return Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
 }
 
-/** A driver's private message that WhatsApp held and delivered late — recent enough to answer. */
-function recentOfflinePrivate(m, now = Date.now()) {
-  if (!m || m.key?.fromMe) return false;
+/**
+ * A held message ('append'): a driver's private one recent enough to pass on?
+ * → 'pass' | 'too_old' | 'no_time' | 'not_private'
+ */
+export function heldPrivateVerdict(m, now = Date.now(), maxAgeMs = OFFLINE_PRIVATE_MAX_AGE_MS) {
+  if (!m || m.key?.fromMe) return 'not_private';
   const jid = m.key?.remoteJid || '';
-  if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter') || jid.startsWith('status@')) return false;
+  if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter') || jid.startsWith('status@')) return 'not_private';
   const at = messageTimeMs(m);
-  return at > 0 && now - at <= OFFLINE_PRIVATE_MAX_AGE_MS;
+  if (!(at > 0)) return 'no_time';
+  return now - at <= maxAgeMs ? 'pass' : 'too_old';
 }
 // By default we never send to @lid — it's a known cause of "Waiting for this
 // message" on Baileys 6.x. Set WA_ALLOW_LID_SEND=true to opt back in for
@@ -1691,6 +1710,14 @@ async function buildSocket(s, phone, { forceReset } = {}) {
       })),
       (s.breathe = s.breathe || makeBreather()),
     ),
+    // Statuses (stories) are acknowledged at the door, never decrypted or queued: one
+    // that hung kept the number deaf for hours and ended the stream every ~50 minutes
+    // (2026-12-02; baileysPatch.js STATUS_EDITS). STATUS_IGNORE=off: as before.
+    shouldIgnoreJid: (jid) => {
+      if (!STATUS_IGNORE || !isStatusJid(jid)) return false;
+      s.statusIgnored = (s.statusIgnored || 0) + 1;
+      return true;
+    },
     markOnlineOnConnect: false,
     syncFullHistory: false,
     // Allow history sync so that signal sessions/prekeys arrive promptly after
@@ -1967,7 +1994,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
 
   // Shared forwarder used by both messages.upsert and messages.update
   // (because retried/re-delivered messages arrive on `update`).
-  async function forwardInbound(m) {
+  async function forwardInbound(m, { held = false } = {}) {
     if (!WEBHOOK_URL) return;
     if (purposeOf(phone)) return;
     if (!m || m.key?.fromMe) return;
@@ -2216,6 +2243,10 @@ async function buildSocket(s, phone, { forceReset } = {}) {
           wa_message_id: m.key?.id || null,
           direction: 'incoming',
           ...quoted,
+          // The message's own time (s) and, when WhatsApp held it, for how long: a
+          // request that comes an hour late can be told apart (2026-12-02).
+          timestamp: Math.round(messageTimeMs(m) / 1000) || undefined,
+          ...(held ? { held: true, held_sec: Math.max(0, Math.round((Date.now() - messageTimeMs(m)) / 1000)) } : {}),
         };
         try {
           logger.info({ phone, jid, driver_phone: digits, msgId: m.key?.id }, 'webhook_forward_attempt');
@@ -2352,10 +2383,14 @@ async function buildSocket(s, phone, { forceReset } = {}) {
     // ones, and the number's own messages, are not.
     if (ev.type === 'append') {
       for (const m of ev.messages || []) {
-        if (!recentOfflinePrivate(m)) continue;
+        const verdict = heldPrivateVerdict(m);
+        if (verdict === 'too_old') {
+          logger.warn({ phone, msgId: m.key?.id, jid: m.key?.remoteJid, ageSec: Math.round((Date.now() - messageTimeMs(m)) / 1000) }, 'offline_private_too_old');
+        }
+        if (verdict !== 'pass') continue;
         logger.info({ phone, msgId: m.key?.id, ageSec: Math.round((Date.now() - messageTimeMs(m)) / 1000) }, 'offline_private_forwarded');
         try {
-          await forwardInbound(m);
+          await forwardInbound(m, { held: true });
         } catch (err) {
           logger.error({ phone, err: err?.message }, 'offline private forward error');
         }
@@ -3375,6 +3410,8 @@ export function snapshotOf(phone) {
     purpose: purposeOf(phone),
     inboundEvents: s.inboundEvents || 0,
     lastInboundEventAt: s.lastInboundEventAt || 0,
+    // Statuses (stories) acknowledged at the door, unread (2026-12-02).
+    statusIgnored: s.statusIgnored || 0,
     socketSince: h?.since || 0,
     timeouts1m: (h?.timeouts || []).filter((t) => now - t <= STUCK_SOCKET.windowMs).length,
     stuckRestartAt: h?.stuckRestartAt || 0,

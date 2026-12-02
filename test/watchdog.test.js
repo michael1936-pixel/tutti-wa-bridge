@@ -219,3 +219,41 @@ test('silence: a number that usually hears little is given the time of its own p
   assert.equal(d.restart, true, JSON.stringify(d));
   assert.equal(d.needMs, SILENCE_DEFAULTS.silenceMs);
 });
+
+test('silence: a busy number alone on its shard is restarted after five quiet minutes (2026-12-02)', () => {
+  const now = 1_000 * MIN;
+  // 058-711-5623 on "b": ~40 a minute, then nothing from 15:21 to 18:02 UTC, with nobody to compare with
+  const deaf = num('A', { now, socketSince: now - 120 * MIN, lastAt: now - 6 * MIN, perMin: 40 });
+  const v = silenceVerdict('A', [deaf], now, SILENCE_DEFAULTS);
+  assert.equal(v.restart, true, JSON.stringify(v));
+  assert.equal(v.solo, true);
+  assert.equal(v.needMs, SILENCE_DEFAULTS.soloSilenceMs);
+  // four quiet minutes are not yet silence
+  const hearing = num('A', { now, socketSince: now - 120 * MIN, lastAt: now - 4 * MIN, perMin: 40 });
+  assert.equal(silenceVerdict('A', [hearing], now, SILENCE_DEFAULTS).reason, 'hearing');
+  // a reconnect that hears nothing is judged five minutes after it, not ten
+  const young = num('A', { now, socketSince: now - 6 * MIN, lastAt: now - 50 * MIN, perMin: 40 });
+  assert.equal(silenceVerdict('A', [young], now, SILENCE_DEFAULTS).restart, true);
+  const younger = num('A', { now, socketSince: now - 3 * MIN, lastAt: now - 50 * MIN, perMin: 40 });
+  assert.equal(silenceVerdict('A', [younger], now, SILENCE_DEFAULTS).reason, 'socket_young');
+});
+
+test('silence: alone, a number that hears little is left to its pace, a quiet one alone', () => {
+  const now = 1_000 * MIN;
+  // ~2 a minute (~350 in three hours): 15 messages take ~7-8 minutes
+  const slow = num('S', { now, socketSince: now - 300 * MIN, lastAt: now - 6 * MIN, perMin: 2 });
+  const v = silenceVerdict('S', [slow], now, SILENCE_DEFAULTS);
+  assert.equal(v.reason, 'quiet_for_its_pace', JSON.stringify(v));
+  const slower = num('S', { now, socketSince: now - 300 * MIN, lastAt: now - 9 * MIN, perMin: 2 });
+  assert.equal(silenceVerdict('S', [slower], now, SILENCE_DEFAULTS).restart, true);
+  // below the solo baseline (a few hundred in three hours): never by silence alone
+  const quiet = num('Q', { now, socketSince: now - 300 * MIN, lastAt: now - 60 * MIN, perMin: 1 });
+  assert.equal(silenceVerdict('Q', [quiet], now, SILENCE_DEFAULTS).reason, 'quiet_number');
+  // a payments number beside it is no station number to compare with
+  const pay = num('P', { now, purpose: 'payments', socketSince: now - 300 * MIN, lastAt: now - 1_000, perMin: 40 });
+  const deaf = num('A', { now, socketSince: now - 120 * MIN, lastAt: now - 6 * MIN, perMin: 40 });
+  assert.equal(silenceVerdict('A', [deaf, pay], now, SILENCE_DEFAULTS).solo, true);
+  // with another station number the old rule stands: ten minutes, and the other must hear
+  const other = num('B', { now, socketSince: now - 120 * MIN, lastAt: now - 1_000, perMin: 40 });
+  assert.equal(silenceVerdict('A', [deaf, other], now, SILENCE_DEFAULTS).reason, 'hearing');
+});
