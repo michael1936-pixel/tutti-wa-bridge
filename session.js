@@ -1665,16 +1665,55 @@ export function statusAckOf(node) {
   if (a.type) attrs.type = a.type;
   return { tag: 'ack', attrs };
 }
+// The same trap with any other tag (2026-12-02, Michael: «זה לא יחזור?»): a HELD stanza
+// (it carries "offline") of a tag nobody here handles is answered with an ack of its own
+// class, and said once per tag per socket (unhandled_stanza_acked), so a new kind
+// cannot hold the number's queue for an hour unseen. Tags Baileys (or the line above)
+// answers itself are left to it; a live stanza of an unknown tag is only said.
+// UNKNOWN_STANZA_ACK=off: only the <status> ack above.
+const HANDLED_TAGS = new Set([
+  'message', 'receipt', 'notification', 'call', 'status', // acknowledged by Baileys / above
+  'ack', 'iq', 'ib', 'success', 'failure', 'stream:error', 'xmlstreamend', 'presence', 'chatstate',
+]);
+const UNKNOWN_STANZA_ACK = String(process.env.UNKNOWN_STANZA_ACK || '').toLowerCase() !== 'off';
+/** → { ack } for a held stanza of a tag nobody answers, { note } for a live one, null otherwise. */
+export function unknownStanzaOf(node) {
+  const a = node?.attrs;
+  if (!node?.tag || HANDLED_TAGS.has(node.tag) || !a?.id || !a.from) return null;
+  if (a.offline == null) return { note: true };
+  const attrs = { id: a.id, to: a.from, class: node.tag };
+  if (a.participant) attrs.participant = a.participant;
+  if (a.recipient) attrs.recipient = a.recipient;
+  if (a.type) attrs.type = a.type;
+  return { ack: { tag: 'ack', attrs } };
+}
 function ackStatusStanzas(s, sock) {
   if (!STATUS_IGNORE) return;
+  const send = (ack, what) => Promise.resolve()
+    .then(() => sock.sendNode(ack))
+    .catch((err) => logger.warn({ phone: s.phone, id: ack.attrs.id, cls: ack.attrs.class, err: err?.message }, `${what}_failed`));
   try {
     sock.ws.on('CB:status', (node) => {
       const ack = statusAckOf(node);
       if (!ack) return;
       s.statusAcked = (s.statusAcked || 0) + 1;
-      Promise.resolve()
-        .then(() => sock.sendNode(ack))
-        .catch((err) => logger.warn({ phone: s.phone, id: ack.attrs.id, err: err?.message }, 'status_ack_failed'));
+      send(ack, 'status_ack');
+    });
+    if (!UNKNOWN_STANZA_ACK) return;
+    const said = new Set();
+    sock.ws.on('frame', (node) => {
+      try {
+        if (!node || typeof node !== 'object') return;
+        const u = unknownStanzaOf(node);
+        if (!u) return;
+        if (u.ack) {
+          s.unknownAcked = (s.unknownAcked || 0) + 1;
+          send(u.ack, 'unhandled_stanza_ack');
+        }
+        if (said.has(node.tag)) return;
+        said.add(node.tag);
+        logger.warn({ phone: s.phone, tag: node.tag, type: node.attrs?.type || null, from: node.attrs?.from || null, held: !!u.ack }, u.ack ? 'unhandled_stanza_acked' : 'unhandled_stanza_seen');
+      } catch (_) { /* never break the frame loop */ }
     });
   } catch (err) {
     logger.error({ phone: s.phone, err: err?.message }, 'status_ack_hook_failed');
@@ -3494,6 +3533,7 @@ export function snapshotOf(phone) {
     // Statuses (stories) acknowledged at the door, unread (2026-12-02).
     statusIgnored: s.statusIgnored || 0,
     statusAcked: s.statusAcked || 0,
+    unknownAcked: s.unknownAcked || 0,
     socketSince: h?.since || 0,
     timeouts1m: (h?.timeouts || []).filter((t) => now - t <= STUCK_SOCKET.windowMs).length,
     stuckRestartAt: h?.stuckRestartAt || 0,

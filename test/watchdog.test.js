@@ -257,3 +257,26 @@ test('silence: alone, a number that hears little is left to its pace, a quiet on
   const other = num('B', { now, socketSince: now - 120 * MIN, lastAt: now - 1_000, perMin: 40 });
   assert.equal(silenceVerdict('A', [deaf, other], now, SILENCE_DEFAULTS).reason, 'hearing');
 });
+
+test('silence: right after a deploy, a station number that heard nothing since it connected is restarted (2026-12-02 19:26)', () => {
+  const now = 1_000 * MIN;
+  // the process is 12 minutes old: no hours of counts to judge a pace by
+  const deaf = num('A', { now, socketSince: now - 11 * MIN, lastAt: 0, perMin: 0, minutes: 12 });
+  const v = silenceVerdict('A', [deaf], now, SILENCE_DEFAULTS);
+  assert.equal(v.restart, true, JSON.stringify(v));
+  assert.equal(v.fresh, true);
+  // nine minutes are not yet enough
+  const early = num('A', { now, socketSince: now - 9 * MIN, lastAt: 0, perMin: 0, minutes: 10 });
+  assert.equal(silenceVerdict('A', [early], now, SILENCE_DEFAULTS).restart, false);
+  // it heard something since it connected: the fresh rule leaves it to the pace rules
+  const heard = num('A', { now, socketSince: now - 11 * MIN, lastAt: now - 10.5 * MIN, perMin: 5, minutes: 12 });
+  assert.equal(silenceVerdict('A', [heard], now, SILENCE_DEFAULTS).restart, false);
+  // beside another station number: only while that one hears
+  const busy = num('B', { now, socketSince: now - 11 * MIN, lastAt: now - 1_000, perMin: 40, minutes: 12 });
+  assert.equal(silenceVerdict('A', [deaf, busy], now, SILENCE_DEFAULTS).restart, true);
+  const quiet = num('B', { now, socketSince: now - 11 * MIN, lastAt: 0, perMin: 0, minutes: 12 });
+  assert.equal(silenceVerdict('A', [deaf, quiet], now, SILENCE_DEFAULTS).restart, false);
+  // an old process keeps the old rules
+  const old = num('Q', { now, socketSince: now - 11 * MIN, lastAt: now - 60 * MIN, perMin: 0.1, minutes: 200 });
+  assert.equal(silenceVerdict('Q', [old], now, SILENCE_DEFAULTS).reason, 'quiet_number');
+});

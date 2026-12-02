@@ -219,6 +219,14 @@ export const SILENCE_DEFAULTS = {
    */
   soloSilenceMs: 5 * 60_000,
   soloBaselineMin: 300,
+  /**
+   * A fresh process (a deploy, a crash) has no hours behind it to judge a pace by,
+   * so the rules above wait up to three hours: 2026-12-02 19:26 UTC, the deploy came
+   * up deaf and nothing moved. While the counts are younger than baselineMs, a
+   * station number that has heard NOTHING since its socket came up, for
+   * freshSilenceMs, is restarted (alone, or while another station number hears).
+   */
+  freshSilenceMs: 10 * 60_000,
 };
 
 /**
@@ -241,6 +249,15 @@ export function silenceVerdict(phone, nums, now, cfg = SILENCE_DEFAULTS) {
   if (!(now - (snap.socketSince || now) >= floorMs)) return { restart: false, reason: 'socket_young' };
   const quietMs = now - Math.max(snap.lastInboundEventAt || 0, snap.socketSince || 0);
   if (quietMs < floorMs) return { restart: false, reason: 'hearing', quietMs };
+  // A fresh process: nothing heard at all since the socket came up is silence enough.
+  const fresh = !!cfg.freshSilenceMs && !!me.series && me.series.spanMs(now) < cfg.baselineMs;
+  const heardSinceSocket = (snap.lastInboundEventAt || 0) > (snap.socketSince || 0);
+  if (fresh && !heardSinceSocket && quietMs >= cfg.freshSilenceMs) {
+    if (solo) return { restart: true, reason: 'inbound_silence', quietMs, othersHeard: null, fresh: true, solo };
+    let othersHeard = 0;
+    for (const n of others) othersHeard = Math.max(othersHeard, n.series.between(now - cfg.silenceMs, now));
+    if (othersHeard >= cfg.othersMin) return { restart: true, reason: 'inbound_silence', quietMs, othersHeard, fresh: true, solo };
+  }
   const baseline = me.series ? me.series.between(now - cfg.baselineMs, now - floorMs) : 0;
   if (baseline < (solo ? cfg.soloBaselineMin : cfg.baselineMin)) return { restart: false, reason: 'quiet_number', quietMs, baseline, solo };
   // Its own pace: the quiet must last as long as it usually takes it to hear expectMin messages.

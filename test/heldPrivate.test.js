@@ -54,3 +54,15 @@ test('status stanza: a held <status> (tag status, not message) gets the ack What
   assert.equal(session.statusAckOf({ tag: 'message', attrs: { from: 'status@broadcast', id: 'X' } }), null);
   assert.equal(session.statusAckOf({ tag: 'status', attrs: { from: 'status@broadcast' } }), null);
 });
+
+test('unknown stanza: a held one of a tag nobody answers gets an ack of its class; known tags and live ones do not', () => {
+  const held = { tag: 'newthing', attrs: { from: 'status@broadcast', id: 'N1', type: 'x', offline: '2', participant: '10000000000001@lid' } };
+  assert.deepEqual(session.unknownStanzaOf(held), {
+    ack: { tag: 'ack', attrs: { id: 'N1', to: 'status@broadcast', class: 'newthing', participant: '10000000000001@lid', type: 'x' } },
+  });
+  assert.deepEqual(session.unknownStanzaOf({ tag: 'newthing', attrs: { from: 'a@s.whatsapp.net', id: 'N2' } }), { note: true });
+  for (const tag of ['message', 'receipt', 'notification', 'call', 'status', 'iq', 'ack', 'ib', 'presence', 'chatstate']) {
+    assert.equal(session.unknownStanzaOf({ tag, attrs: { from: 'a@s.whatsapp.net', id: 'K', offline: '1' } }), null, tag);
+  }
+  assert.equal(session.unknownStanzaOf({ tag: 'newthing', attrs: { offline: '1' } }), null);
+});

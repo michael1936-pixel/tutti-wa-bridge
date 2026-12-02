@@ -670,7 +670,7 @@ function watchdogTick() {
       const v = silenceVerdict(n.phone, nums, now, WD.silence);
       if (v.restart) {
         void restartNumber(n.phone, 'inbound_silence', {
-          quietMin: Math.round(v.quietMs / 60_000), othersHeard: v.othersHeard, baseline: v.baseline, solo: !!v.solo,
+          quietMin: Math.round(v.quietMs / 60_000), othersHeard: v.othersHeard, baseline: v.baseline, solo: !!v.solo, fresh: !!v.fresh,
         });
         continue;
       }
