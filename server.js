@@ -97,15 +97,21 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 // The one sender of every number's group messages (feedPack.js, 2026-11-21):
 // alone while a lane is free, in packs when all are busy. The numbers hand
 // their messages over the IPC channel ({ t: 'group_feed', payload }).
+// The last answer for each message on its way: told to its number when the
+// packer is done with it (the number's inbox journal, inbox.js).
+const feedStatus = new WeakMap();
 const feedPacker = makeFeedPacker({
   // One URL, or the copies of the function in turn (GROUP_FEED_WEBHOOK_URLS; 2026-11-24).
   post: feedPosters({ urls: feedUrls(), secret: GROUP_FEED_WEBHOOK_SECRET }),
   lanes: Number(process.env.GROUP_FEED_PACK_LANES || 3),
   max: Number(process.env.GROUP_FEED_PACK_MAX || 40),
-  onResult: (m, r) => logger.info(
-    { phone: m.station_phone, jid: m.wa_group_jid, msgId: m.wa_message_id, status: r.status, body: r.body, attempt: r.attempt, packed: r.packed, queued: r.queued },
-    'group_feed_forward_result',
-  ),
+  onResult: (m, r) => {
+    feedStatus.set(m, r.status);
+    logger.info(
+      { phone: m.station_phone, jid: m.wa_group_jid, msgId: m.wa_message_id, status: r.status, body: r.body, attempt: r.attempt, packed: r.packed, queued: r.queued },
+      'group_feed_forward_result',
+    );
+  },
   onError: (m, err, r) => logger.error(
     { phone: m?.station_phone, jid: m?.wa_group_jid, err: err?.message, attempt: r.attempt, packed: r.packed },
     'group_feed forward failed',
@@ -276,7 +282,19 @@ async function startWorker(phone) {
       }
     } else if (m.t === 'group_feed') {
       // A group message of this number, on its way to the server (feedPack.js).
-      if (m.payload && typeof m.payload === 'object') void feedPacker.add(m.payload);
+      if (m.payload && typeof m.payload === 'object') {
+        const payload = m.payload;
+        const sent = feedPacker.add(payload);
+        // The number's journal waits for this word: answered (its status) or given up on (0).
+        if (m.ack) {
+          void sent.then(() => {
+            if (w.child !== child || !child.connected) return;      // its next process finds it open
+            try {
+              child.send({ t: 'group_feed_done', jid: payload.wa_group_jid, id: payload.wa_message_id, status: feedStatus.get(payload) || 0 }, () => {});
+            } catch (_) { /* the same */ }
+          });
+        }
+      }
     } else if (m.t === 'event') {
       if (m.event === 'session_stuck_restart') {
         void reportWatchdog('watchdog_restart_number', { phone, reason: 'query_timeouts', action: 'socket', ...(m.fields || {}) });

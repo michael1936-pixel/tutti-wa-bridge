@@ -33,6 +33,7 @@ import {
   shutdownSessions,
   onStatusChange,
   onSessionEvent,
+  inboxAck,
   logger,
 } from './session.js';
 import { installSignalConsoleFilter, signalFilterOn } from './signalNoise.js';
@@ -94,6 +95,11 @@ process.on('message', async (m) => {
     if (typeof m.forgetRefused === 'boolean') setForgetRefused(m.forgetRefused);
     if (typeof m.stopLoops === 'boolean') setStopLoops(m.stopLoops);
     send({ t: 'state', snap: snapshotOf(PHONE) });
+    return;
+  }
+  // What became of a group message the supervisor sent for this number (inbox.js).
+  if (m.t === 'group_feed_done') {
+    inboxAck(PHONE, m.jid, m.id, m.status);
     return;
   }
   if (m.t === 'restart_socket') {

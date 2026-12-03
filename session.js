@@ -32,6 +32,11 @@
 //   AUTH_DIR           — absolute path to the persistent volume
 //                        (defaults to "/data" — match Railway's volume mount).
 //   PORT               — provided by Railway.
+//
+// Optional:
+//   INBOX_JOURNAL      — "off" (default) | "record" | "on": every message that comes is
+//                        written to <AUTH_DIR>/inbox/<number>/ before it is handled and
+//                        sent again until the server answered for it (inbox.js).
 // =============================================================================
 
 import pino from 'pino';
@@ -52,6 +57,7 @@ import makeWASocket, {
 } from 'baileys';
 import { isOwnParticipant, makeRetryCounter, parseGroupLimit, RETRY_RULES } from './retryGuard.js';
 import { quotedOf, messageWords, innerMessage } from './quoted.js';
+import { makeInbox, inboxMode, inboxKind, outcomeOf } from './inbox.js';
 import { baileysPatched } from './baileysPatch.js';
 import { countsAsStuck, kindsLine, makeQueryTrace } from './queryTrace.js';
 import { PICTURE, makePictureGate, readPicture } from './pictureGate.js';
@@ -201,6 +207,11 @@ const GROUP_FEED_WEBHOOK_SECRET = process.env.GROUP_FEED_WEBHOOK_SECRET || '';
 // packs when it is busy (feedPack.js, 2026-11-21). "off": every number sends
 // its own, one call a message, as before.
 const GROUP_FEED_PACK = String(process.env.GROUP_FEED_PACK || 'on').toLowerCase() !== 'off';
+// The inbox journal (inbox.js, 2026-12-03): every message that comes is written
+// to the volume before it is handled and closed only when the server answered
+// for it. INBOX_JOURNAL: "off" (as before), "record" (written and counted,
+// nothing sent again), "on" (what stays open is sent again).
+const INBOX_MODE = inboxMode();
 
 // Lightweight in-memory cache for groupMetadata lookups so we don't hammer
 // WhatsApp on every inbound group message. 5 min TTL is plenty — group
@@ -222,7 +233,7 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'wrapped-text-2026-12-03';
+const BRIDGE_BUILD = 'inbox-journal-2026-12-03';
 
 /**
  * How old a held private message may be and still be passed on. 30 minutes until
@@ -1732,6 +1743,76 @@ function ackStatusStanzas(s, sock) {
  * Build a fresh Baileys socket for the phone. Does NOT request the pairing
  * code — that is done by `pair()` once the socket signals readiness.
  */
+/** The number's journal: opened once, with what the process before left open. null when off. */
+function inboxOf(s, phone) {
+  if (INBOX_MODE === 'off' || purposeOf(phone)) return null;
+  if (s.inbox !== undefined) return s.inbox;
+  try {
+    const inbox = makeInbox({
+      dir: path.join(AUTH_ROOT, 'inbox', String(phone)),
+      ...(globalThis.__bridgeInboxRules ? { rules: globalThis.__bridgeInboxRules } : {}),
+      onError: (err, what) => logger.error({ phone, what, err: err?.message }, 'inbox_error'),
+    });
+    const open = inbox.load();
+    s.inbox = inbox;
+    logger.info({ phone, mode: INBOX_MODE, open }, 'inbox_loaded');
+  } catch (err) {
+    s.inbox = null;         // no journal: every message is handled as before it
+    logger.error({ phone, err: err?.message }, 'inbox_load_failed');
+  }
+  return s.inbox;
+}
+
+/** The supervisor's word on a group message it sent for this number (server.js, feedPack.js). */
+export function inboxAck(phone, jid, id, status) {
+  const inbox = sessions.get(String(phone))?.inbox;
+  if (!inbox) return;
+  const k = `${jid || ''}|${id || ''}`;
+  const outcome = outcomeOf(status);
+  if (outcome) inbox.done(k, outcome); else inbox.failed(k);
+}
+
+// What is still open is tried again (mode "on"), a few at a time; in "record"
+// only how many would be. Every 10 minutes the count of what came against what
+// the server answered for is written (inbox_ledger); old files go once an hour.
+const INBOX_TICK_MS = 5_000;
+const INBOX_LEDGER_MS = 10 * 60_000;
+let inboxTicking = false;
+export async function inboxTick(now = Date.now()) {
+  if (inboxTicking) return;
+  inboxTicking = true;
+  try {
+    for (const s of sessions.values()) {
+      const inbox = s.inbox;
+      if (!inbox) continue;
+      if (now - (s.inboxLedgerAt || 0) >= INBOX_LEDGER_MS) {
+        if (s.inboxLedgerAt) logger.info({ phone: s.phone, mode: INBOX_MODE, ...inbox.stats() }, 'inbox_ledger');
+        s.inboxLedgerAt = now;
+      }
+      if (now - (s.inboxSweepAt || 0) >= 3_600_000) { s.inboxSweepAt = now; inbox.sweep(); }
+      if (s.status !== 'connected' || typeof s.inboxReplay !== 'function') continue;
+      if (INBOX_MODE !== 'on') {
+        const n = inbox.dueCount();
+        if (n && n !== s.inboxWouldReplay) logger.info({ phone: s.phone, would_replay: n }, 'inbox_would_replay');
+        s.inboxWouldReplay = n;
+        continue;
+      }
+      const batch = inbox.due(200);
+      if (!batch.length) continue;
+      logger.info(
+        { phone: s.phone, n: batch.length, private: batch.filter((e) => e.kind === 'p').length, from_before_restart: batch.filter((e) => e.old).length, ...inbox.stats() },
+        'inbox_replay',
+      );
+      for (const e of batch) {
+        try { await s.inboxReplay(e); } catch (err) { logger.error({ phone: s.phone, err: err?.message }, 'inbox_replay_error'); }
+      }
+    }
+  } finally {
+    inboxTicking = false;
+  }
+}
+if (INBOX_MODE !== 'off') setInterval(() => { void inboxTick(); }, INBOX_TICK_MS).unref();
+
 async function createSocket(phone, { forceReset } = {}) {
   const s = ensureSession(phone);
   // One build at a time per number: a /pair and a reconnect that meet share it.
@@ -1776,8 +1857,8 @@ async function buildSocket(s, phone, { forceReset } = {}) {
   let versionError = null;
   try {
     const result = await Promise.race([
-      fetchLatestBaileysVersion(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000)),
+      globalThis.__bridgeTestSocket ? null : fetchLatestBaileysVersion(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000).unref?.()),
     ]);
     if (result?.version) {
       version = result.version;
@@ -1803,7 +1884,10 @@ async function buildSocket(s, phone, { forceReset } = {}) {
   const token = {};
   s.liveToken = token;
   const isLive = () => s.liveToken === token;
-  const sock = makeWASocket({
+  inboxOf(s, phone);
+  // test/endToEnd.test.js builds the number on a socket of its own: the real
+  // handlers below, no WhatsApp.
+  const sock = (globalThis.__bridgeTestSocket || makeWASocket)({
     version,
     logger: healthLogger(baileysLogger.child({ scope: 'baileys', phone }), s),
     printQRInTerminal: false,
@@ -2135,7 +2219,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
     logger.info({ phone, jid, msgId: m.key?.id, shape }, event);
   }
 
-  async function forwardInbound(m, { held = false } = {}) {
+  async function forwardInbound(m, { held = false, track = null, replay = false } = {}) {
     if (!WEBHOOK_URL) return;
     if (purposeOf(phone)) return;
     if (!m || m.key?.fromMe) return;
@@ -2283,7 +2367,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
 
     // Successful decrypt — clear failure counter for this peer.
     s.inboundDecryptFails.delete(jid);
-    markInbound(s, true, m.key?.id);
+    if (!replay) markInbound(s, true, m.key?.id);
 
     // The inter-arm heartbeat proved the ear works — that was its whole job;
     // the webhook and the app never see it (HEARTBEAT, 2026-11-03). By the
@@ -2361,11 +2445,13 @@ async function buildSocket(s, phone, { forceReset } = {}) {
                 }),
               });
               const respText = await resp.text().catch(() => '');
+              if (track) track.status = resp.status;
               logger.info(
                 { phone, jid, msgId: m.key?.id, status: resp.status, body: respText.slice(0, 300) },
                 'lid_only_forwarded'
               );
             } catch (err) {
+              if (track) track.retry = true;
               logger.error({ phone, err: err?.message }, 'lid_only_forward_failed');
             }
           }
@@ -2401,11 +2487,13 @@ async function buildSocket(s, phone, { forceReset } = {}) {
             body: JSON.stringify(payload),
           });
           const respText = await resp.text().catch(() => '');
+          if (track) track.status = resp.status;
           logger.info(
-            { phone, jid, driver_phone: digits, status: resp.status, body: respText.slice(0, 300) },
+            { phone, jid, driver_phone: digits, status: resp.status, body: respText.slice(0, 300), ...(replay ? { replay: true } : {}) },
             'webhook_forward_result'
           );
         } catch (err) {
+          if (track) track.retry = true;
           logger.error({ phone, err: err?.message }, 'webhook forward failed');
         }
   }
@@ -2482,6 +2570,29 @@ async function buildSocket(s, phone, { forceReset } = {}) {
   sock.ev.on('groups.update', (list) => { for (const g of list || []) dropSendGroup(s, g?.id); });
   sock.ev.on('groups.upsert', (list) => { for (const g of list || []) dropSendGroup(s, g?.id); });
 
+  // One message on its way, with the journal around it (inbox.js): written
+  // before it is handled; closed when the server answered for it or it was
+  // passed over; left open — to be tried again — when the way failed.
+  async function tracked(kind, m, run, errorLine) {
+    const inbox = s.inbox || null;
+    const k = inbox && inboxKind(m) === kind ? inbox.note(m, messageTimeMs(m)) : null;
+    const track = { ack: !!k };
+    try {
+      await run(track);
+    } catch (err) {
+      logger.error({ phone, err: err?.message, msgId: m?.key?.id }, errorLine);
+      if (k) inbox.failed(k);
+      return;
+    }
+    if (!k || track.handed) return;
+    const outcome = track.retry ? null : track.status != null ? outcomeOf(track.status) : 'skip';
+    if (outcome) inbox.done(k, outcome); else inbox.failed(k);
+  }
+  // An open message, tried again by this socket (inboxTick).
+  s.inboxReplay = (e) => (e.kind === 'p'
+    ? tracked('p', e.m, (track) => forwardInbound(e.m, { held: true, track, replay: true }), 'inbox replay private error')
+    : tracked('g', e.m, (track) => forwardGroupInbound(e.m, e.at, { track, replay: true }), 'inbox replay group error'));
+
   sock.ev.on('messages.upsert', async (ev) => {
     // Heard anything at all (even a message that will not decrypt): the
     // supervisor's silence watchdog compares the numbers by it (server.js).
@@ -2530,11 +2641,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
         }
         if (verdict !== 'pass') continue;
         logger.info({ phone, msgId: m.key?.id, ageSec: Math.round((Date.now() - messageTimeMs(m)) / 1000) }, 'offline_private_forwarded');
-        try {
-          await forwardInbound(m, { held: true });
-        } catch (err) {
-          logger.error({ phone, err: err?.message }, 'offline private forward error');
-        }
+        await tracked('p', m, (track) => forwardInbound(m, { held: true, track }), 'offline private forward error');
       }
       return;
     }
@@ -2547,16 +2654,8 @@ async function buildSocket(s, phone, { forceReset } = {}) {
     // busy minute queued every post behind the webhook call of the one before.
     const groupJobs = [];
     for (const m of ev.messages || []) {
-      groupJobs.push(
-        forwardGroupInbound(m, receivedMs).catch((err) => {
-          logger.error({ phone, err: err?.message }, 'group_feed forward handler error');
-        }),
-      );
-      try {
-        await forwardInbound(m);
-      } catch (err) {
-        logger.error({ phone, err: err?.message }, 'messages.upsert handler error');
-      }
+      groupJobs.push(tracked('g', m, (track) => forwardGroupInbound(m, receivedMs, { track }), 'group_feed forward handler error'));
+      await tracked('p', m, (track) => forwardInbound(m, { track }), 'messages.upsert handler error');
     }
     await Promise.all(groupJobs);
   });
@@ -2587,7 +2686,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
     );
   }
 
-  async function forwardGroupInbound(m, receivedMs = Date.now()) {
+  async function forwardGroupInbound(m, receivedMs = Date.now(), { track = null, replay = false } = {}) {
     if (!m || m.key?.fromMe) return;
     if (purposeOf(phone)) return;
     const jid = m.key?.remoteJid || '';
@@ -2637,7 +2736,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
     }
 
     if (!m.message) return;
-    markInbound(s, false, m.key?.id);
+    if (!replay) markInbound(s, false, m.key?.id);
 
     // The words, read through the wrappers. 2026-12-03: a driver's "ת" to our
     // post in a group with disappearing messages came as ephemeralMessage and
@@ -2710,7 +2809,9 @@ async function buildSocket(s, phone, { forceReset } = {}) {
     // each; a 5xx or a network error is tried once more after a short pause.
     if (GROUP_FEED_PACK && typeof process.send === 'function' && process.connected) {
       try {
-        process.send({ t: 'group_feed', payload });
+        // With the journal on the supervisor says what became of it (inboxAck).
+        process.send({ t: 'group_feed', payload, ...(track?.ack ? { ack: true } : {}) });
+        if (track) track.handed = true;
         return;
       } catch (_) { /* the supervisor is gone: this number sends it itself, below */ }
     }
@@ -2740,10 +2841,11 @@ async function buildSocket(s, phone, { forceReset } = {}) {
             { phone, jid, msgId: m.key?.id, status: resp.status, body: respText.slice(0, 200), attempt, queued: groupForwardQueue.length },
             'group_feed_forward_result',
           );
+          if (track) track.status = resp.status;
           if (resp.status < 500 || attempt === 2) return;
         } catch (err) {
           logger.error({ phone, jid, err: err?.message, attempt }, 'group_feed forward failed');
-          if (attempt === 2) return;
+          if (attempt === 2) { if (track) track.retry = true; return; }
         }
         await new Promise((r) => setTimeout(r, 3_000));
       }
@@ -3555,6 +3657,8 @@ export function snapshotOf(phone) {
     statusIgnored: s.statusIgnored || 0,
     statusAcked: s.statusAcked || 0,
     unknownAcked: s.unknownAcked || 0,
+    // The inbox journal: what came, what the server answered for, what is open.
+    inbox: s.inbox ? { mode: INBOX_MODE, ...s.inbox.stats() } : null,
     socketSince: h?.since || 0,
     timeouts1m: (h?.timeouts || []).filter((t) => now - t <= STUCK_SOCKET.windowMs).length,
     stuckRestartAt: h?.stuckRestartAt || 0,

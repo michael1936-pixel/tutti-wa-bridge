@@ -239,10 +239,14 @@ test('the wait in the line is said apart, and the leaving time is stamped at lea
 test('wired: a number hands its group messages to the one sender of all numbers', () => {
   const session = readFileSync(new URL('../session.js', import.meta.url), 'utf8');
   const server = readFileSync(new URL('../server.js', import.meta.url), 'utf8');
-  assert.ok(session.includes("process.send({ t: 'group_feed', payload })"));
+  assert.ok(session.includes("process.send({ t: 'group_feed', payload, ...(track?.ack ? { ack: true } : {}) })"));
   assert.ok(session.includes('await groupForwardSlot(async () => {'), 'the old way stays for GROUP_FEED_PACK=off');
   assert.ok(server.includes("} else if (m.t === 'group_feed') {"));
-  assert.ok(server.includes('void feedPacker.add(m.payload);'));
+  assert.ok(server.includes('const sent = feedPacker.add(payload);'));
+  // 2026-12-03, the inbox journal: the sender tells the number what became of its message
+  const worker = readFileSync(new URL('../worker.js', import.meta.url), 'utf8');
+  assert.ok(server.includes("child.send({ t: 'group_feed_done', jid: payload.wa_group_jid, id: payload.wa_message_id, status: feedStatus.get(payload) || 0 }"));
+  assert.ok(worker.includes('inboxAck(PHONE, m.jid, m.id, m.status);'));
 });
 
 // 2026-11-24: several copies of the server's function, each request to the next in turn.
