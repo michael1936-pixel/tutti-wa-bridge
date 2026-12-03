@@ -41,6 +41,9 @@ test('quote: both forwards — the group feed and the private line — read it t
   assert.ok(session.includes("import { quotedOf, messageWords, innerMessage } from './quoted.js';"));
   // and their words through the wrappers too (2026-12-03)
   assert.equal(session.split('messageWords(m.message)').length - 1, 2);
+  // 2026-12-03: the private line still read the quote from a variable that was gone ("msg is not defined")
+  assert.equal(session.split('quotedOf(m.message)').length - 1, 2);
+  assert.ok(!session.includes('quotedOf(msg)'));
   assert.equal(session.split('quotedOf(').length - 1, 3);
   assert.ok(!session.includes('quotedMsg.extendedTextMessage?.text'));
 });

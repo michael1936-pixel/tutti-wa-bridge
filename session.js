@@ -2297,7 +2297,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
     // of the ride's post names the ride without a code — the webhook reads
     // quoted_text to find it.
     // Read from whatever shape his WhatsApp sent the quote in (quoted.js).
-    const quotedPost = quotedOf(msg);
+    const quotedPost = quotedOf(m.message);
     const quotedText = quotedPost.text;
     const quoted = quotedText
       ? { quoted_text: String(quotedText).slice(0, 4000), quoted_wa_message_id: quotedPost.id }
