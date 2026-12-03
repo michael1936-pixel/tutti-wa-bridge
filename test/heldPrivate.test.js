@@ -82,3 +82,17 @@ test('shape: the kinds of a message, through its wrappers, never its words', () 
   assert.equal(session.messageShape({ reactionMessage: { text: '👍' } }), 'reactionMessage');
   assert.ok(!session.messageShape(m).includes('secret'));
 });
+
+test('a message with nothing to decrypt: its <unavailable> type and its chat are told, never content', () => {
+  const node = (content, attrs = {}) => ({ tag: 'message', attrs: { from: '120363000000000001@g.us', type: 'text', id: 'X', ...attrs }, content });
+  assert.deepEqual(session.contentlessOf(node([{ tag: 'unavailable', attrs: { type: 'hosted_unavailable_fanout' } }], { addressing_mode: 'lid' })), {
+    jid: '120363000000000001@g.us', kind: 'hosted_unavailable_fanout', tags: 'unavailable', type: 'text', addressing: 'lid',
+  });
+  assert.equal(session.contentlessOf(node([{ tag: 'unavailable', attrs: {} }])).kind, 'unavailable');
+  assert.equal(session.contentlessOf(node([{ tag: 'reporting', attrs: {} }])).kind, 'no_unavailable');
+  // a message with something to decrypt, and every other stanza: nothing to tell
+  assert.equal(session.contentlessOf(node([{ tag: 'enc', attrs: { type: 'skmsg' } }])), null);
+  assert.equal(session.contentlessOf(node([{ tag: 'plaintext', attrs: {} }])), null);
+  assert.equal(session.contentlessOf({ tag: 'receipt', attrs: {}, content: [] }), null);
+  assert.equal(session.contentlessOf(node(undefined)), null);
+});

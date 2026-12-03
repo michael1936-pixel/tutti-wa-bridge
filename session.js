@@ -1706,6 +1706,51 @@ export function unknownStanzaOf(node) {
   if (a.type) attrs.type = a.type;
   return { ack: { tag: 'ack', attrs } };
 }
+/**
+ * A message WhatsApp hands over with NOTHING to decrypt in it (no <enc>): what it
+ * says instead — the type of its <unavailable> child — and where it is from.
+ * null for every other stanza. Never content. (2026-12-04: one number read no
+ * message at all in three of its groups, and nothing in the log said why.)
+ */
+export function contentlessOf(node) {
+  if (!node || node.tag !== 'message' || !Array.isArray(node.content)) return null;
+  const tags = node.content.map((c) => c?.tag).filter(Boolean);
+  if (tags.includes('enc') || tags.includes('plaintext')) return null;
+  const un = node.content.find((c) => c?.tag === 'unavailable');
+  return {
+    jid: String(node.attrs?.from || ''),
+    kind: un ? String(un.attrs?.type || 'unavailable') : 'no_unavailable',
+    tags: [...new Set(tags)].sort().join(','),
+    type: node.attrs?.type || null,
+    addressing: node.attrs?.addressing_mode || null,
+  };
+}
+
+// Said once per chat and kind every ten minutes, with how many came in between.
+function traceContentless(s, sock) {
+  const seen = new Map();       // jid|kind -> { n, saidAt }
+  try {
+    sock.ws.on('frame', (node) => {
+      try {
+        const c = contentlessOf(node);
+        if (!c) return;
+        const k = c.jid + '|' + c.kind;
+        const e = seen.get(k) || { n: 0, saidAt: 0 };
+        e.n++;
+        seen.set(k, e);
+        const now = Date.now();
+        if (now - e.saidAt < 10 * 60_000) return;
+        logger.warn({ phone: s.phone, ...c, count: e.n, offline: node.attrs?.offline != null }, 'message_without_content');
+        e.saidAt = now;
+        e.n = 0;
+        if (seen.size > 2_000) seen.clear();
+      } catch (_) { /* never break the frame loop */ }
+    });
+  } catch (err) {
+    logger.error({ phone: s.phone, err: err?.message }, 'contentless_hook_failed');
+  }
+}
+
 function ackStatusStanzas(s, sock) {
   if (!STATUS_IGNORE) return;
   const send = (ack, what) => Promise.resolve()
@@ -1963,6 +2008,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
   s.pairingReady = false;
   traceConnectFrames(s, sock);
   ackStatusStanzas(s, sock);
+  traceContentless(s, sock);
   // A new socket starts its health anew — but remembers when a stuck one was
   // last ended, so a stuck number is restarted at most once a minute.
   s.health = {
@@ -2724,6 +2770,8 @@ async function buildSocket(s, phone, { forceReset } = {}) {
           participant: participant || null,
           senderPn: senderPnRaw || null,
           addressingMode: m.key?.addressingMode || null,
+          // Why: Baileys' own words for it ("Message absent from node", "No session found…").
+          reason: typeof m.messageStubParameters?.[0] === 'string' ? m.messageStubParameters[0].slice(0, 80) : null,
         },
         'group_feed_decryption_failed'
       );
