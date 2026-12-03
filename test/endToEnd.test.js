@@ -55,7 +55,7 @@ fs.writeFileSync(path.join(dir, 'auth', PHONE, 'creds.json'), JSON.stringify({ r
 
 let ev = null;
 globalThis.__bridgeInboxRules = {
-  retainMs: 12 * 3_600_000, maxAgeMs: 6 * 3_600_000, lostAckMs: 15 * 60_000,
+  retainMs: 3_600_000, maxAgeMs: 3_600_000, lostAckMs: 15 * 60_000,
   privateRetryMs: [0], groupRetryMs: [0],        // no pause: the test calls the tick itself
 };
 globalThis.__bridgeTestSocket = () => {

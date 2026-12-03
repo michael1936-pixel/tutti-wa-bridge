@@ -1774,7 +1774,7 @@ export function inboxAck(phone, jid, id, status) {
 
 // What is still open is tried again (mode "on"), a few at a time; in "record"
 // only how many would be. Every 10 minutes the count of what came against what
-// the server answered for is written (inbox_ledger); old files go once an hour.
+// the server answered for is written (inbox_ledger); a file goes an hour after its last line.
 const INBOX_TICK_MS = 5_000;
 const INBOX_LEDGER_MS = 10 * 60_000;
 let inboxTicking = false;
@@ -1789,7 +1789,7 @@ export async function inboxTick(now = Date.now()) {
         if (s.inboxLedgerAt) logger.info({ phone: s.phone, mode: INBOX_MODE, ...inbox.stats() }, 'inbox_ledger');
         s.inboxLedgerAt = now;
       }
-      if (now - (s.inboxSweepAt || 0) >= 3_600_000) { s.inboxSweepAt = now; inbox.sweep(); }
+      if (now - (s.inboxSweepAt || 0) >= 5 * 60_000) { s.inboxSweepAt = now; inbox.sweep(); }
       if (s.status !== 'connected' || typeof s.inboxReplay !== 'function') continue;
       if (INBOX_MODE !== 'on') {
         const n = inbox.dueCount();

@@ -13,10 +13,11 @@
 // before left open. The server takes a message id once (wa_inbound_seen, and
 // the group feed's "first"), so a second delivery changes nothing there.
 //
-// On disk: <dir>/<YYYYMMDDHH>.jsonl, a line per event —
+// On disk: <dir>/<YYYYMMDDHHmm>.jsonl (a file per ten minutes), a line per event —
 //   {"t":"in","k":"<jid>|<id>","kind":"p"|"g","at":ms,"ts":ms,"m":{...}}
 //   {"t":"done","k":"<jid>|<id>","at":ms,"o":"sent:200"|"skip"|"expired"|...}
-// Files older than `retainMs` are deleted. In memory: only what is open, and
+// A file is deleted an hour after its last line (Michael, 2026-12-03: «תקצר
+// לשעה») — so a message is tried again for an hour, not longer. In memory: only what is open, and
 // where its line lies (file, position, length) — never the message itself.
 //
 // Pure of WhatsApp: no Baileys, no socket (test/inbox.test.js).
@@ -26,8 +27,8 @@ import fs from 'fs';
 import path from 'path';
 
 export const INBOX_DEFAULTS = {
-  retainMs: 12 * 3_600_000,     // files kept this long
-  maxAgeMs: 6 * 3_600_000,      // a message older than this is not sent any more
+  retainMs: 3_600_000,          // a file is kept this long after its last line
+  maxAgeMs: 3_600_000,          // a message that came longer ago than this is not sent any more
   lostAckMs: 15 * 60_000,       // handed on and never answered for: tried again
   // The pause before each further try. A private request has a driver waiting.
   privateRetryMs: [5_000, 20_000, 60_000, 120_000, 300_000],
@@ -50,11 +51,16 @@ export function inboxKind(m) {
   return jid.endsWith('@g.us') ? 'g' : 'p';
 }
 
-const hourName = (ms) => new Date(ms).toISOString().slice(0, 13).replace(/[-T]/g, '') + '.jsonl';
+// A file per ten minutes, named by when it starts. (The first night's files were
+// a file per hour, <YYYYMMDDHH>: read and deleted by the same rule.)
+const SLOT_MS = 10 * 60_000;
+const hourName = (ms) => new Date(Math.floor(ms / SLOT_MS) * SLOT_MS).toISOString().slice(0, 16).replace(/[-T:]/g, '') + '.jsonl';
 const hourOfName = (name) => {
-  const x = /^(\d{4})(\d{2})(\d{2})(\d{2})\.jsonl$/.exec(name);
-  return x ? Date.UTC(+x[1], +x[2] - 1, +x[3], +x[4]) : NaN;
+  const x = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})?\.jsonl$/.exec(name);
+  return x ? Date.UTC(+x[1], +x[2] - 1, +x[3], +x[4], +(x[5] || 0)) : NaN;
 };
+/** When the file's last line could have been written. */
+const endOfName = (name) => hourOfName(name) + (/^\d{12}\./.test(name) ? SLOT_MS : 3_600_000);
 
 // A message as a line: bytes as base64, no picture previews (they are most of
 // a media message's weight and nothing here reads them).
@@ -106,7 +112,7 @@ export function makeInbox({
     const t = now();
     const names = fs.readdirSync(dir).filter((n) => Number.isFinite(hourOfName(n))).sort();
     for (const name of names) {
-      if (t - hourOfName(name) > rules.retainMs + 3_600_000) {
+      if (t - endOfName(name) > rules.retainMs) {
         try { fs.unlinkSync(fileOf(name)); } catch (_) { /* next time */ }
         continue;
       }
@@ -193,7 +199,7 @@ export function makeInbox({
     const out = [];
     const picked = [];
     for (const [k, e] of open) {
-      if (t - e.ts > rules.maxAgeMs) { done(k, 'expired'); continue; }
+      if (t - e.at > rules.maxAgeMs) { done(k, 'expired'); continue; }
       if (e.flying) {
         if (t - (e.flownAt || e.at) < rules.lostAckMs) continue;
         counts.lost++;                       // handed on, never answered for
@@ -226,7 +232,7 @@ export function makeInbox({
     const t = now();
     let n = 0;
     for (const e of open.values()) {
-      if (t - e.ts > rules.maxAgeMs) continue;
+      if (t - e.at > rules.maxAgeMs) continue;
       if (e.flying ? t - (e.flownAt || e.at) >= rules.lostAckMs : e.nextAt <= t) n++;
     }
     return n;
@@ -240,7 +246,7 @@ export function makeInbox({
     try { names = fs.readdirSync(dir); } catch (_) { return 0; }
     for (const name of names) {
       const h = hourOfName(name);
-      if (!Number.isFinite(h) || t - h <= rules.retainMs + 3_600_000) continue;
+      if (!Number.isFinite(h) || t - endOfName(name) <= rules.retainMs) continue;
       for (const [k, e] of open) if (e.file === name) { open.delete(k); counts.expired++; }
       try { fs.unlinkSync(fileOf(name)); sizes.delete(name); removed++; } catch (_) { /* next time */ }
     }

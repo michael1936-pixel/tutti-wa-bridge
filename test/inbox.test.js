@@ -128,7 +128,7 @@ test('inbox: handed on and never answered for — tried again after 15 minutes, 
   assert.equal(inbox.stats().lost, 1);
 });
 
-test('inbox: a request older than six hours is closed, not sent', () => {
+test('inbox: a request that came more than an hour ago is closed, not sent', () => {
   const now = clock();
   const inbox = makeInbox({ dir: tmp(), now });
   inbox.load();
@@ -166,16 +166,46 @@ test('inbox: picture previews are not written, bytes are written short', () => {
   assert.equal(JSON.parse(text).m.message.imageMessage.mediaKey, 'AQID');
 });
 
-test('inbox: old files are deleted, with what was open in them', () => {
+test('inbox: a file is deleted an hour after its last line, with what was open in it (Michael: «תקצר לשעה»)', () => {
   const dir = tmp();
-  const now = clock();
+  const now = clock();                          // 20:24 — the file of 20:20–20:30
   const inbox = makeInbox({ dir, now });
   inbox.load();
   inbox.note(priv('A'), T0);
-  now.add(INBOX_DEFAULTS.retainMs + 2 * HOUR + MIN);
+  assert.deepEqual(fs.readdirSync(dir), ['202612032020.jsonl']);
+  now.add(65 * MIN);                            // 21:29: its last line may be of 20:30 — not an hour yet
+  assert.equal(inbox.sweep(), 0);
+  now.add(2 * MIN);                             // 21:31
   assert.equal(inbox.sweep(), 1);
   assert.deepEqual(fs.readdirSync(dir), []);
   assert.equal(inbox.stats().open, 0);
+  assert.equal(INBOX_DEFAULTS.retainMs, HOUR);
+  assert.equal(INBOX_DEFAULTS.maxAgeMs, HOUR);
+});
+
+test('inbox: the first night\'s files (a file per hour) are read and deleted by the same rule', () => {
+  const dir = tmp();
+  const now = clock();
+  fs.writeFileSync(path.join(dir, '2026120320.jsonl'), JSON.stringify({ t: 'in', k: 'a@s.whatsapp.net|OLD', kind: 'p', at: T0, ts: T0, m: priv('OLD') }) + '\n');
+  const inbox = makeInbox({ dir, now });
+  assert.equal(inbox.load(), 1);
+  assert.equal(inbox.due().length, 1);
+  now.add(97 * MIN);                            // 22:01: an hour after 21:00
+  assert.equal(inbox.sweep(), 1);
+  // and a process that starts later does not read such a file at all
+  fs.writeFileSync(path.join(dir, '2026120320.jsonl'), 'x\n');
+  assert.equal(makeInbox({ dir, now }).load(), 0);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test('inbox: a message WhatsApp held for hours still gets its hour of tries from when it came', () => {
+  const now = clock();
+  const inbox = makeInbox({ dir: tmp(), now });
+  inbox.load();
+  const k = inbox.note(priv('A'), T0 - 5 * HOUR);     // sent five hours ago, handed over now
+  inbox.failed(k);
+  now.add(5_000);
+  assert.equal(inbox.due().length, 1);
 });
 
 test('inbox: before load() nothing is written — the message is handled the old way', () => {
