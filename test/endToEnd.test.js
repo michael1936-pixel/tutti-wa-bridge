@@ -54,15 +54,22 @@ fs.mkdirSync(path.join(dir, 'auth', PHONE), { recursive: true });
 fs.writeFileSync(path.join(dir, 'auth', PHONE, 'creds.json'), JSON.stringify({ registered: true }));
 
 let ev = null;
+let ws = null;
+const posted = [];                      // what the number sent to WhatsApp: { jid, text, edit }
 globalThis.__bridgeInboxRules = {
   retainMs: 3_600_000, maxAgeMs: 3_600_000, lostAckMs: 15 * 60_000,
   privateRetryMs: [0], groupRetryMs: [0],        // no pause: the test calls the tick itself
 };
 globalThis.__bridgeTestSocket = () => {
   ev = new EventEmitter();
+  ws = new EventEmitter();
   const real = {
     ev,
-    ws: new EventEmitter(),
+    ws,
+    sendMessage: async (jid, content, opts) => {
+      posted.push({ jid, text: content?.text, edit: content?.edit?.id || null });
+      return { key: { remoteJid: jid, fromMe: true, id: opts?.messageId || `SENT${posted.length}` }, message: { conversation: content?.text } };
+    },
     user: { id: `${PHONE}:1@s.whatsapp.net` },
     authState: { creds: { registered: true } },
     groupMetadata: async (jid) => ({ id: jid, subject: 'קבוצת בדיקה', participants: [] }),
@@ -174,6 +181,70 @@ test('what has no words is closed and not sent; the count of what came equals wh
   assert.equal(st.skipped, 2);
   assert.equal(st.open, 0);
   assert.equal(st.in, st.sent + st.skipped + st.refused + st.expired + st.open);
+});
+
+// ---- a group the number cannot read (restricted.js, 2026-12-04) ------------
+const RESTRICTED = '120363000000000077@g.us';
+const emptyFrame = (i) => ws.emit('frame', {
+  tag: 'message',
+  attrs: { from: RESTRICTED, id: `DROP${i}`, type: 'text', participant: `1000000000000${i}@lid`, addressing_mode: 'lid' },
+  content: [{ tag: 'unavailable', attrs: { type: 'sender_drop' } }, { tag: 'reporting', attrs: {} }],
+});
+const restrictedNow = () => session.snapshotOf(PHONE).restrictedGroups.map((g) => g.jid);
+
+test('a group that hands over empty messages is mapped, and a post to it asks for an answer in private', async () => {
+  const { RESTRICTED_NOTE_DEFAULT } = await import('../restricted.js');
+  // before: a post goes out as it is
+  let out = await session.runRoute('POST /send', { body: { session: PHONE, jid: RESTRICTED, text: '13:15 ים פת 220', noTyping: true } });
+  assert.equal(out.code, 200);
+  assert.equal(posted.at(-1).text, '13:15 ים פת 220');
+  assert.deepEqual(restrictedNow(), []);
+
+  emptyFrame(1); emptyFrame(2);
+  assert.deepEqual(restrictedNow(), []);
+  emptyFrame(3);
+  assert.deepEqual(restrictedNow(), [RESTRICTED]);
+
+  // the map is on the volume: the next process knows at once
+  const file = JSON.parse(fs.readFileSync(path.join(dir, 'restricted', `${PHONE}.json`), 'utf8'));
+  assert.deepEqual(Object.keys(file.groups), [RESTRICTED]);
+
+  // its own route, and /groups' word on the group
+  const map = await session.runRoute('GET /restricted-groups', { query: { session: PHONE } });
+  assert.equal(map.code, 200);
+  assert.equal(map.body.total, 1);
+  assert.equal(map.body.groups[0].jid, RESTRICTED);
+  assert.equal(map.body.groups[0].drops, 3);
+  assert.equal(map.body.groups[0].senders, 3);
+
+  // a post to it carries the line; one to another group, and a private message, do not
+  out = await session.runRoute('POST /send', { body: { session: PHONE, jid: RESTRICTED, text: '14:00 בב ים 180', noTyping: true } });
+  assert.equal(out.code, 200);
+  assert.equal(out.body.restricted, true);
+  assert.equal(posted.at(-1).text, `14:00 בב ים 180\n\n${RESTRICTED_NOTE_DEFAULT}`);
+  out = await session.runRoute('POST /send', { body: { session: PHONE, jid: GROUP, text: '14:00 בב ים 180', noTyping: true } });
+  assert.equal(out.body.restricted, undefined);
+  assert.equal(posted.at(-1).text, '14:00 בב ים 180');
+
+  // an edit of the post keeps the line, once
+  out = await session.runRoute('POST /edit', { body: { session: PHONE, jid: RESTRICTED, id: 'SENT1', text: '14:00 בב ים 180 ✅' } });
+  assert.equal(out.code, 200);
+  assert.equal(posted.at(-1).edit, 'SENT1');
+  assert.equal(posted.at(-1).text, `14:00 בב ים 180 ✅\n\n${RESTRICTED_NOTE_DEFAULT}`);
+});
+
+test('the admins turned the setting off: five readable messages, and the group is read and posted to as any other', async () => {
+  for (let i = 0; i < 5; i++) {
+    const m = groupMsg({ conversation: `הודעה ${i}` });
+    m.key.remoteJid = RESTRICTED;
+    upsert(m);
+  }
+  await until(() => restrictedNow().length === 0);
+  const out = await session.runRoute('POST /send', { body: { session: PHONE, jid: RESTRICTED, text: '15:00 ים בב 200', noTyping: true } });
+  assert.equal(out.body.restricted, undefined);
+  assert.equal(posted.at(-1).text, '15:00 ים בב 200');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'restricted', `${PHONE}.json`), 'utf8')).groups, {});
+  await settled();
 });
 
 test.after(async () => {

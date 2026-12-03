@@ -173,7 +173,7 @@ test('routing: the routes answer their own 400 first, then 409 for an unknown nu
 test('every route the bridge had is routed', () => {
   const keys = ROUTES.map((r) => r.key).sort();
   assert.deepEqual(keys, [
-    'DELETE /session/:phone', 'GET /groups', 'POST /delete', 'POST /edit', 'POST /group-invite', 'POST /logout', 'POST /pair',
+    'DELETE /session/:phone', 'GET /groups', 'GET /restricted-groups', 'POST /delete', 'POST /edit', 'POST /group-invite', 'POST /logout', 'POST /pair',
     'POST /profile-pic', 'POST /react', 'POST /reset', 'POST /reset-peer', 'POST /send', 'POST /send-reply', 'POST /session/:phone/logout',
   ].sort());
 });

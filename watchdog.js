@@ -60,6 +60,12 @@ export const ROUTES = [
     phoneOf: (req) => digits(req.query?.session || req.query?.phone || ''),
     missing: () => null, bad: { error: 'session required' },
   },
+  // The groups a number cannot read (restricted.js, 2026-12-04): its own map, no socket call.
+  {
+    method: 'GET', path: '/restricted-groups', key: 'GET /restricted-groups', timeoutMs: 15_000,
+    phoneOf: (req) => digits(req.query?.session || req.query?.phone || ''),
+    missing: () => null, bad: { error: 'session required' },
+  },
   // Two routes of the numbers that were never routed here (2026-11-24): every
   // call answered 404 "Cannot POST" - the app's mark on a driver's message
   // never reached WhatsApp (whatsapp-chat-send), and the groups' invite links

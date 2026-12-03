@@ -37,6 +37,8 @@
 //   INBOX_JOURNAL      — "off" (default) | "record" | "on": every message that comes is
 //                        written to <AUTH_DIR>/inbox/<number>/ before it is handled and
 //                        sent again until the server answered for it (inbox.js).
+//   RESTRICTED_NOTE    — the line a post ends with in a group this number cannot read
+//                        (restricted.js): unset — the default line; "off" — none; else that text.
 // =============================================================================
 
 import pino from 'pino';
@@ -58,6 +60,7 @@ import makeWASocket, {
 import { isOwnParticipant, makeRetryCounter, parseGroupLimit, RETRY_RULES } from './retryGuard.js';
 import { quotedOf, messageWords, innerMessage } from './quoted.js';
 import { makeInbox, inboxMode, inboxKind, outcomeOf } from './inbox.js';
+import { makeRestricted, restrictedNote, withRestrictedNote, RESTRICTED_KIND } from './restricted.js';
 import { baileysPatched } from './baileysPatch.js';
 import { countsAsStuck, kindsLine, makeQueryTrace } from './queryTrace.js';
 import { PICTURE, makePictureGate, readPicture } from './pictureGate.js';
@@ -233,7 +236,7 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'inbox-journal-2026-12-03';
+const BRIDGE_BUILD = 'restricted-groups-2026-12-04';
 
 /**
  * How old a held private message may be and still be passed on. 30 minutes until
@@ -1734,6 +1737,7 @@ function traceContentless(s, sock) {
       try {
         const c = contentlessOf(node);
         if (!c) return;
+        if (c.kind === RESTRICTED_KIND) s.restricted?.drop(c.jid, node.attrs?.participant || '');
         const k = c.jid + '|' + c.kind;
         const e = seen.get(k) || { n: 0, saidAt: 0 };
         e.n++;
@@ -1788,6 +1792,44 @@ function ackStatusStanzas(s, sock) {
  * Build a fresh Baileys socket for the phone. Does NOT request the pairing
  * code — that is done by `pair()` once the socket signals readiness.
  */
+// The groups a number cannot read (restricted.js): the map is kept in
+// <AUTH_DIR>/restricted/<number>.json and said when it changes.
+const RESTRICTED_NOTE = restrictedNote();
+const restrictedFile = (phone) => path.join(AUTH_ROOT, 'restricted', `${phone}.json`);
+function restrictedOf(s, phone) {
+  if (s.restricted !== undefined) return s.restricted;
+  let saved = null;
+  try { saved = JSON.parse(fs.readFileSync(restrictedFile(phone), 'utf8')); } catch (_) { /* none yet */ }
+  const save = () => {
+    try {
+      fs.mkdirSync(path.dirname(restrictedFile(phone)), { recursive: true });
+      fs.writeFileSync(restrictedFile(phone), JSON.stringify(s.restricted.toJSON()));
+    } catch (err) {
+      logger.error({ phone, err: err?.message }, 'restricted_save_failed');
+    }
+  };
+  try {
+    s.restricted = makeRestricted({
+      saved,
+      onChange: (event, g) => {
+        s.restricted.sweep();
+        save();
+        const line = event === 'restricted' ? 'group_restricted' : 'group_readable_again';
+        const say = (name) => logger.warn({ phone, jid: g.jid, group_name: name, drops: g.drops, senders: g.senders, since: g.since, restricted_now: s.restricted.size() }, line);
+        // The group's name, when the socket can tell it; the line goes out either way.
+        const sock = s.sock;
+        if (!sock) { say(null); return; }
+        Promise.resolve().then(() => getCachedGroupMetadata(sock, g.jid)).then((meta) => say(meta?.subject || null), () => say(null));
+      },
+    });
+    if (s.restricted.size()) logger.warn({ phone, restricted_now: s.restricted.size(), jids: s.restricted.list().map((g) => g.jid) }, 'restricted_groups_loaded');
+  } catch (err) {
+    s.restricted = null;
+    logger.error({ phone, err: err?.message }, 'restricted_load_failed');
+  }
+  return s.restricted;
+}
+
 /** The number's journal: opened once, with what the process before left open. null when off. */
 function inboxOf(s, phone) {
   if (INBOX_MODE === 'off' || purposeOf(phone)) return null;
@@ -1930,6 +1972,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
   s.liveToken = token;
   const isLive = () => s.liveToken === token;
   inboxOf(s, phone);
+  restrictedOf(s, phone);
   // test/endToEnd.test.js builds the number on a socket of its own: the real
   // handlers below, no WhatsApp.
   const sock = (globalThis.__bridgeTestSocket || makeWASocket)({
@@ -2785,6 +2828,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
 
     if (!m.message) return;
     if (!replay) markInbound(s, false, m.key?.id);
+    if (!replay) s.restricted?.read(jid);
 
     // The words, read through the wrappers. 2026-12-03: a driver's "ת" to our
     // post in a group with disappearing messages came as ephemeralMessage and
@@ -3232,8 +3276,13 @@ app.post('/send', async (req, res) => {
     return res.status(409).json({ error: 'session_missing', status: s?.status ?? 'not_started' });
   }
   try {
-    const out = await sendAndCache(phone, String(jid), { text: String(text) }, { noTyping: noTyping === true });
-    res.json({ ok: true, id: out.id, jid: out.jid });
+    // A group this number cannot read (restricted.js): the post asks the drivers
+    // to answer in private — an answer in the group never reaches the bridge.
+    const restricted = !!RESTRICTED_NOTE && String(jid).endsWith('@g.us') && s.restricted?.is(String(jid)) === true;
+    const body = restricted ? withRestrictedNote(text, RESTRICTED_NOTE) : String(text);
+    const out = await sendAndCache(phone, String(jid), { text: body }, { noTyping: noTyping === true });
+    if (restricted) logger.info({ phone, jid: String(jid), msgId: out.id }, 'send_restricted_note');
+    res.json({ ok: true, id: out.id, jid: out.jid, ...(restricted ? { restricted: true } : {}) });
   } catch (e) {
     res.status(500).json({ ok: false, error: e?.message || String(e) });
   }
@@ -3279,8 +3328,9 @@ app.post('/edit', async (req, res) => {
   }
   const targetJid = String(jid);
   try {
+    const restricted = !!RESTRICTED_NOTE && targetJid.endsWith('@g.us') && s.restricted?.is(targetJid) === true;
     const sent = await s.sock.sendMessage(targetJid, {
-      text: String(text),
+      text: restricted ? withRestrictedNote(text, RESTRICTED_NOTE) : String(text),
       edit: { remoteJid: targetJid, fromMe: true, id: String(id) },
     });
     if (sent?.key?.id && sent?.message) rememberOutgoing(phone, sent.key.id, sent.message, targetJid);
@@ -3487,6 +3537,17 @@ app.post('/reset-peer', async (req, res) => {
   }
 });
 
+// The groups this number cannot read (restricted.js): which, since when, how
+// many messages came empty. No socket call — the map the number keeps.
+app.get('/restricted-groups', async (req, res) => {
+  const phone = String(req.query.session || req.query.phone || '').replace(/\D/g, '');
+  if (!phone) return res.status(400).json({ error: 'session required' });
+  const s = sessions.get(phone);
+  if (!s) return res.status(409).json({ error: 'session_missing', status: 'not_started' });
+  const groups = (s.restricted?.list() || []).map((g) => ({ ...g, name: groupMetaCache.get(g.jid)?.meta?.subject || null }));
+  res.json({ ok: true, build: BRIDGE_BUILD, note: RESTRICTED_NOTE || null, total: groups.length, groups });
+});
+
 // List all WhatsApp groups the connected session participates in.
 // Read-only operation — does not mutate any session state.
 app.get('/groups', async (req, res) => {
@@ -3517,6 +3578,8 @@ app.get('/groups', async (req, res) => {
           : Array.isArray(g.participants) ? g.participants.length : null,
         announce: !!g.announce,
         isSessionAdmin: false,
+        // A group this number cannot read (restricted.js): answers in it never arrive.
+        restricted: s.restricted?.is(g.id) === true,
       };
       if (Array.isArray(g.participants)) {
         for (const p of g.participants) {
@@ -3564,6 +3627,7 @@ app.get('/groups', async (req, res) => {
       membersFilled: fill.filled,
       membersStillMissing: Math.max(0, fill.missing - MEMBERS_FILL.perCall),
       totalGroups: groups.length,
+      restrictedGroups: groups.filter((g) => g.restricted).length,
       totalWithParticipants,
       sampleParticipantId,
       groups,
@@ -3707,6 +3771,8 @@ export function snapshotOf(phone) {
     unknownAcked: s.unknownAcked || 0,
     // The inbox journal: what came, what the server answered for, what is open.
     inbox: s.inbox ? { mode: INBOX_MODE, ...s.inbox.stats() } : null,
+    // Groups this number cannot read (restricted.js).
+    restrictedGroups: s.restricted ? s.restricted.list() : [],
     socketSince: h?.since || 0,
     timeouts1m: (h?.timeouts || []).filter((t) => now - t <= STUCK_SOCKET.windowMs).length,
     stuckRestartAt: h?.stuckRestartAt || 0,
