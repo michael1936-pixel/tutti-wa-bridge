@@ -51,7 +51,7 @@ import makeWASocket, {
   DEFAULT_CONNECTION_CONFIG,
 } from 'baileys';
 import { isOwnParticipant, makeRetryCounter, parseGroupLimit, RETRY_RULES } from './retryGuard.js';
-import { quotedOf } from './quoted.js';
+import { quotedOf, messageWords, innerMessage } from './quoted.js';
 import { baileysPatched } from './baileysPatch.js';
 import { countsAsStuck, kindsLine, makeQueryTrace } from './queryTrace.js';
 import { PICTURE, makePictureGate, readPicture } from './pictureGate.js';
@@ -222,7 +222,7 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'status-ack-2026-12-02';
+const BRIDGE_BUILD = 'wrapped-text-2026-12-03';
 
 /**
  * How old a held private message may be and still be passed on. 30 minutes until
@@ -243,6 +243,14 @@ const STATUS_IGNORE = String(process.env.STATUS_IGNORE || '').toLowerCase() !== 
 globalThis.__bridgeStatus = { plainAck: (jid) => STATUS_IGNORE && isStatusJid(jid) };
 
 /** A message's own time, in ms (Baileys gives a number or a protobuf Long). */
+/** The kinds a message is made of (its keys, through wrappers), never its content. */
+export function messageShape(message) {
+  const keys = (o) => Object.keys(o || {}).filter((k) => k !== 'messageContextInfo').sort().join(',');
+  const outer = keys(message);
+  const inner = innerMessage(message);
+  return inner && inner !== message ? outer + '>' + keys(inner) : outer;
+}
+
 export function messageTimeMs(m) {
   const t = m?.messageTimestamp;
   const sec = t && typeof t === 'object' && typeof t.toNumber === 'function' ? t.toNumber() : Number(t || 0);
@@ -2114,6 +2122,19 @@ async function buildSocket(s, phone, { forceReset } = {}) {
 
   // Shared forwarder used by both messages.upsert and messages.update
   // (because retried/re-delivered messages arrive on `update`).
+  // A message with no words we could read: its kind is logged (the message's
+  // keys, never its content), once per kind per minute, so a new shape that
+  // hides a request shows up in the log instead of vanishing.
+  function noteNoText(st, event, jid, m) {
+    const shape = messageShape(m.message);
+    const now = Date.now();
+    st.noTextSeen = st.noTextSeen || new Map();
+    const last = st.noTextSeen.get(event + shape) || 0;
+    if (now - last < 60_000) return;
+    st.noTextSeen.set(event + shape, now);
+    logger.info({ phone, jid, msgId: m.key?.id, shape }, event);
+  }
+
   async function forwardInbound(m, { held = false } = {}) {
     if (!WEBHOOK_URL) return;
     if (purposeOf(phone)) return;
@@ -2251,14 +2272,14 @@ async function buildSocket(s, phone, { forceReset } = {}) {
     }
 
     if (!m.message) return;
-    const msg = m.message;
-    const text =
-      msg.conversation ||
-      msg.extendedTextMessage?.text ||
-      msg.imageMessage?.caption ||
-      msg.videoMessage?.caption ||
-      '';
-    if (!text || !String(text).trim()) return;
+    // The words, read through the wrappers (disappearing messages, view-once,
+    // captioned document, edit) — before 2026-12-03 a wrapped one was dropped
+    // here without a line.
+    const text = messageWords(m.message);
+    if (!text.trim()) {
+      noteNoText(s, 'private_no_text', jid, m);
+      return;
+    }
 
     // Successful decrypt — clear failure counter for this peer.
     s.inboundDecryptFails.delete(jid);
@@ -2618,14 +2639,14 @@ async function buildSocket(s, phone, { forceReset } = {}) {
     if (!m.message) return;
     markInbound(s, false, m.key?.id);
 
-    // Extract plain text (conversation / extendedText / image caption).
-    const text =
-      m.message?.conversation ||
-      m.message?.extendedTextMessage?.text ||
-      m.message?.imageMessage?.caption ||
-      m.message?.videoMessage?.caption ||
-      '';
-    if (!text || typeof text !== 'string' || !text.trim()) return;
+    // The words, read through the wrappers. 2026-12-03: a driver's "ת" to our
+    // post in a group with disappearing messages came as ephemeralMessage and
+    // was dropped here without a line — the request never reached the app.
+    const text = messageWords(m.message);
+    if (!text.trim()) {
+      noteNoText(s, 'group_feed_no_text', jid, m);
+      return;
+    }
 
     // Group subject (cached briefly to avoid spamming groupMetadata).
     let groupName = null;

@@ -13,7 +13,7 @@
 
 const WRAPPERS = [
   'ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension',
-  'documentWithCaptionMessage', 'editedMessage',
+  'documentWithCaptionMessage', 'editedMessage', 'deviceSentMessage',
 ];
 
 /** The message inside its wrappers (disappearing, view-once, captioned document, edit). */

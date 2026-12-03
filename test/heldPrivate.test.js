@@ -66,3 +66,19 @@ test('unknown stanza: a held one of a tag nobody answers gets an ack of its clas
   }
   assert.equal(session.unknownStanzaOf({ tag: 'newthing', attrs: { offline: '1' } }), null);
 });
+
+test('words: a "ת" in a disappearing-messages group (ephemeralMessage) is read, as a bare one is (2026-12-03)', async () => {
+  const { messageWords } = await import('../quoted.js');
+  const reply = { extendedTextMessage: { text: 'ת', contextInfo: { stanzaId: '3EB0000000000000000001' } } };
+  assert.equal(messageWords(reply), 'ת');
+  assert.equal(messageWords({ ephemeralMessage: { message: reply } }), 'ת');
+  assert.equal(messageWords({ deviceSentMessage: { message: { conversation: 'ת' } } }), 'ת');
+  assert.equal(messageWords({ reactionMessage: { text: '👍' } }), '');
+});
+
+test('shape: the kinds of a message, through its wrappers, never its words', () => {
+  const m = { messageContextInfo: {}, ephemeralMessage: { message: { extendedTextMessage: { text: 'secret words' } } } };
+  assert.equal(session.messageShape(m), 'ephemeralMessage>extendedTextMessage');
+  assert.equal(session.messageShape({ reactionMessage: { text: '👍' } }), 'reactionMessage');
+  assert.ok(!session.messageShape(m).includes('secret'));
+});
