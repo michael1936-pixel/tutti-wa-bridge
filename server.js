@@ -51,6 +51,7 @@ import { parseMode } from './retryMode.js';
 import { parseGroupLimit } from './retryGuard.js';
 import { makeFeedPacker, feedPosters, feedUrls } from './feedPack.js';
 import { installSignalConsoleFilter, signalFilterOn } from './signalNoise.js';
+import { logoutKeepingPairing, pairKeepingPairing, sweepKept } from './keptPairing.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -421,18 +422,14 @@ const backend = {
   },
   async call(route, phone, req) {
     const payload = { body: req.body || {}, query: req.query || {}, params: req.params || {} };
+    // Isolation off: the routes as they are. Keys a logout put aside are not
+    // put back there (no process to stop first) — they expire, as a delete did.
     if (local) return local.runRoute(route.key, payload);
-    let w = workers.get(phone);
-    if (route.spawn) {
-      // /pair: the number's process is started (or waited for) first.
-      try {
-        await startWorker(phone);
-      } catch (err) {
-        return { code: 500, body: { ok: false, error: err?.message || 'worker_start_failed', stage: 'pair' } };
-      }
-      w = workers.get(phone);
-    }
-    if (route.logout) return logoutViaWorker(route, phone, payload);
+    // A number's /logout and /pair one after the other, never across each other:
+    // they move its keys (keptPairing.js).
+    if (route.spawn) return pairingTurn(phone, () => pairViaWorker(route, phone, payload));
+    if (route.logout) return pairingTurn(phone, () => logoutViaWorker(route, phone, payload));
+    const w = workers.get(phone);
     if (!w || w.removed) return { code: 409, body: { error: 'session_missing', status: 'not_started' } };
     if (w.state !== 'up') return { code: 409, body: { error: 'session_missing', status: 'connecting' } };
     const out = await rpcWorker(w, route.key, payload, route.timeoutMs);
@@ -440,13 +437,72 @@ const backend = {
   },
 };
 
+/** One /logout or /pair of a number at a time, in the order they came. */
+const pairingTurns = new Map(); // phone -> the last turn's promise
+function pairingTurn(phone, run) {
+  const before = pairingTurns.get(phone) || Promise.resolve();
+  const turn = before.catch(() => {}).then(run);
+  const settled = turn.catch(() => {});
+  pairingTurns.set(phone, settled);
+  void settled.then(() => { if (pairingTurns.get(phone) === settled) pairingTurns.delete(phone); });
+  return turn;
+}
+
+/**
+ * /pair: the number's process is started (or waited for) first, then asked.
+ *
+ * A pairing that could not even begin gives the number back the pairing it had
+ * (keptPairing.js): the logout that came before it put the keys aside, and they
+ * are put back here — with the number's process down, never under a socket —
+ * and the number reconnects as it was. 2026-12-06: the bridge could not reach
+ * WhatsApp, «חבר» was pressed, and the station's number lost its pairing to a
+ * pairing that never happened.
+ */
+async function pairViaWorker(route, phone, payload) {
+  const stopIt = async () => {
+    const w = workers.get(phone);
+    if (w) await stopWorker(w, { remove: true });
+  };
+  return pairKeepingPairing({
+    root: AUTH_ROOT,
+    phone,
+    pair: async () => {
+      try {
+        await startWorker(phone);
+        const w = workers.get(phone);
+        if (!w || w.removed) return { code: 409, body: { error: 'session_missing', status: 'not_started' } };
+        if (w.state !== 'up') return { code: 409, body: { error: 'session_missing', status: 'connecting' } };
+        return (await rpcWorker(w, route.key, payload, route.timeoutMs)) || { code: 409, body: { error: 'session_missing', status: 'connecting' } };
+      } catch (err) {
+        return { code: 500, body: { ok: false, error: err?.message || 'worker_start_failed', stage: 'pair' } };
+      }
+    },
+    stop: stopIt,
+    start: () => { void startWorker(phone).catch((err) => logger.error({ phone, err: err?.message }, 'worker_restart_failed')); },
+    onRestored: (out) => logger.warn({ phone, error: out?.body?.error || null }, 'pairing_restored'),
+  });
+}
+
 /** The number's own logout runs in its process; then the process ends. */
 async function logoutViaWorker(route, phone, payload) {
-  const w = workers.get(phone);
-  let out = null;
-  if (w && w.state === 'up') out = await rpcWorker(w, route.key, payload, route.timeoutMs);
-  if (w) await stopWorker(w, { remove: true });
-  // Whatever the process managed: the number's files are gone (as before).
+  // WhatsApp was told (the number was connected): its keys are dead, and are
+  // deleted as before. It was NOT told — the number was down, or its process
+  // did not answer: a pairing still there is put aside for the /pair that
+  // follows, not deleted (keptPairing.js).
+  const { out, kept } = await logoutKeepingPairing({
+    root: AUTH_ROOT,
+    phone,
+    logout: async () => {
+      const w = workers.get(phone);
+      return w && w.state === 'up' ? rpcWorker(w, route.key, payload, route.timeoutMs) : null;
+    },
+    stop: async () => {
+      const w = workers.get(phone);
+      if (w) await stopWorker(w, { remove: true });
+    },
+  });
+  if (kept) logger.warn({ phone }, 'pairing_kept');
+  // Whatever is left of the number's files is gone (as before).
   await fs.promises.rm(path.join(AUTH_ROOT, 'auth', phone), { recursive: true, force: true }).catch(() => {});
   await fs.promises.rm(path.join(AUTH_ROOT, 'purpose', `${phone}.txt`), { force: true }).catch(() => {});
   limiter.forget(phone);
@@ -827,6 +883,15 @@ async function main() {
     if (local) for (const p of local.sessionPhones()) localSeries(p).add(Date.now(), local.snapshotOf(p)?.inboundEvents || 0);
     try { watchdogTick(); } catch (err) { logger.error({ err: err?.message }, 'watchdog_tick_failed'); }
   }, WD.tickMs);
+  // Keys a logout put aside and no /pair came back for are deleted (keptPairing.js).
+  const sweepKeptPairings = () => {
+    try {
+      const gone = sweepKept(AUTH_ROOT);
+      if (gone.length) logger.info({ phones: gone }, 'pairing_kept_expired');
+    } catch (err) { logger.error({ err: err?.message }, 'pairing_kept_sweep_failed'); }
+  };
+  sweepKeptPairings();
+  setInterval(sweepKeptPairings, 60_000).unref?.();
 
   app.listen(PORT, () => {
     logger.info(

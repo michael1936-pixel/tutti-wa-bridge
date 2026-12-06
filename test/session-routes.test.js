@@ -35,7 +35,8 @@ test('missing fields answer the same 400', async () => {
 test('logout of an unknown number wipes nothing that is not there and says ok', async () => {
   fs.mkdirSync(path.join(dir, 'auth', '972500000002'), { recursive: true });
   const out = await session.runRoute('DELETE /session/:phone', { params: { phone: '972500000002' } });
-  assert.deepEqual(out, { code: 200, body: { ok: true, phone: '972500000002' } });
+  // told: WhatsApp was told (a connected number); kept: its pairing was put aside (keptPairing.js)
+  assert.deepEqual(out, { code: 200, body: { ok: true, phone: '972500000002', told: false, kept: false } });
   assert.equal(fs.existsSync(path.join(dir, 'auth', '972500000002')), false);
 });
 

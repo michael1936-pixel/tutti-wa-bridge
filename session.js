@@ -62,6 +62,7 @@ import { isOwnParticipant, makeRetryCounter, parseGroupLimit, RETRY_RULES } from
 import { quotedOf, messageWords, innerMessage } from './quoted.js';
 import { makeInbox, inboxMode, inboxKind, outcomeOf } from './inbox.js';
 import { makeRestricted, restrictedNote, withRestrictedNote, RESTRICTED_KIND } from './restricted.js';
+import { keepPairing, dropKept } from './keptPairing.js';
 import { chooseWaVersion, noteGoodVersion, noteRejectedVersion, readVersionMemory, reconnectDelayMs, QUICK_RECONNECTS } from './waVersion.js';
 import { baileysPatched } from './baileysPatch.js';
 import { countsAsStuck, kindsLine, makeQueryTrace } from './queryTrace.js';
@@ -238,7 +239,7 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'wa-version-2026-12-06';
+const BRIDGE_BUILD = 'kept-pairing-2026-12-06';
 
 /**
  * How old a held private message may be and still be passed on. 30 minutes until
@@ -1926,7 +1927,9 @@ async function buildSocket(s, phone, { forceReset } = {}) {
   // Never two sockets on one number's keys.
   await destroySocket(s);
   if (forceReset) {
-    await wipeAuth(phone);
+    // The pairing the number has is put aside, not deleted: it is given up only
+    // when the new pairing has begun (keptPairing.js).
+    if (!keepPairing(AUTH_ROOT, phone)) await wipeAuth(phone);
     outgoingCache.delete(phone);
   }
 
@@ -3005,7 +3008,9 @@ async function buildSocket(s, phone, { forceReset } = {}) {
           setStatus(s, 'failed', {
             lastError: `reconnect gave up after ${attempts} attempts: ${msg}`,
           });
-          if (code === 403) { s.reconnectAttempts = 0; return; }
+          // A number that was never paired (a pairing left in the middle, a
+          // mistyped number) has nothing to come back to: it stops here too.
+          if (code === 403 || !sock.authState?.creds?.registered) { s.reconnectAttempts = 0; return; }
         }
         // Exponential-ish backoff: 2s, 4s, 8s, 16s, 30s cap.
         // The first try at once (was 2 s) when the socket that closed had been up
@@ -3252,14 +3257,25 @@ async function logoutHandler(req, res) {
   const phone = String(req.params.phone || req.query.session || req.body?.session || '').replace(/\D/g, '');
   if (!phone) return res.status(400).json({ error: 'phone required' });
   const s = sessions.get(phone);
+  // Was WhatsApp told? Only a connected number can tell it: its device is then
+  // removed from the phone and its keys are dead.
+  let told = false;
   if (s) {
-    try { await s.sock?.logout?.(); } catch (_) { /* ignore */ }
+    const wasConnected = s.status === 'connected' && !!s.sock;
+    try { await s.sock?.logout?.(); told = wasConnected; } catch (_) { /* ignore */ }
     await destroySocket(s);
   }
-  await wipeAuth(phone);
+  // Not told (the number was down): its device is still linked and its keys are
+  // still good — put aside for the /pair that follows, and put back if that
+  // pairing cannot begin (keptPairing.js). 2026-12-06: this logout deleted the
+  // station number's keys while the bridge could not reach WhatsApp at all.
+  let kept = false;
+  if (told) dropKept(AUTH_ROOT, phone);
+  else kept = keepPairing(AUTH_ROOT, phone);
+  if (!kept) await wipeAuth(phone);
   await setPurpose(phone, null);
   sessions.delete(phone);
-  res.json({ ok: true, phone });
+  res.json({ ok: true, phone, told, kept });
 }
 
 app.post('/logout', logoutHandler);
