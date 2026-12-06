@@ -50,6 +50,7 @@ import { createRequire } from 'module';
 import makeWASocket, {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   DisconnectReason,
   makeCacheableSignalKeyStore,
@@ -61,6 +62,7 @@ import { isOwnParticipant, makeRetryCounter, parseGroupLimit, RETRY_RULES } from
 import { quotedOf, messageWords, innerMessage } from './quoted.js';
 import { makeInbox, inboxMode, inboxKind, outcomeOf } from './inbox.js';
 import { makeRestricted, restrictedNote, withRestrictedNote, RESTRICTED_KIND } from './restricted.js';
+import { chooseWaVersion, noteGoodVersion, noteRejectedVersion, readVersionMemory, reconnectDelayMs, QUICK_RECONNECTS } from './waVersion.js';
 import { baileysPatched } from './baileysPatch.js';
 import { countsAsStuck, kindsLine, makeQueryTrace } from './queryTrace.js';
 import { PICTURE, makePictureGate, readPicture } from './pictureGate.js';
@@ -236,7 +238,7 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'restricted-groups-2026-12-04';
+const BRIDGE_BUILD = 'wa-version-2026-12-06';
 
 /**
  * How old a held private message may be and still be passed on. 30 minutes until
@@ -1795,6 +1797,8 @@ function ackStatusStanzas(s, sock) {
 // The groups a number cannot read (restricted.js): the map is kept in
 // <AUTH_DIR>/restricted/<number>.json and said when it changes.
 const RESTRICTED_NOTE = restrictedNote();
+// The version that last connected, and the ones WhatsApp refused (waVersion.js).
+const WA_VERSION_FILE = path.join(AUTH_ROOT, 'wa-version.json');
 const restrictedFile = (phone) => path.join(AUTH_ROOT, 'restricted', `${phone}.json`);
 function restrictedOf(s, phone) {
   if (s.restricted !== undefined) return s.restricted;
@@ -1935,32 +1939,26 @@ async function buildSocket(s, phone, { forceReset } = {}) {
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(dir);
-  // Try to fetch the latest WhatsApp Web version with a 10s timeout. If the
-  // remote endpoint is unreachable, fall back to a known-good version and log
-  // it loudly so we know we're not running the freshest protocol.
-  const FALLBACK_WA_VERSION = [2, 3000, 1033893291];
-  let version = FALLBACK_WA_VERSION;
-  let versionSource = 'fallback';
-  let versionError = null;
-  try {
-    const result = await Promise.race([
-      globalThis.__bridgeTestSocket ? null : fetchLatestBaileysVersion(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000).unref?.()),
-    ]);
-    if (result?.version) {
-      version = result.version;
-      versionSource = result.isLatest === false ? 'remote-stale' : 'remote';
-    }
-  } catch (err) {
-    versionError = err?.message || String(err);
-  }
-  logger.info(
+  // The WhatsApp Web version this number presents (waVersion.js). 2026-12-06:
+  // the one place it was asked of stopped answering, Baileys' months-old
+  // built-in version was presented instead, and WhatsApp refused every number
+  // ("405: Connection Failure") for hours. Now WhatsApp itself is asked first,
+  // and an old built-in answer is never taken over the version that last
+  // connected (kept on the volume) — nor one WhatsApp has refused.
+  const chosen = await chooseWaVersion({
+    fetchWaWeb: globalThis.__bridgeTestSocket ? null : () => fetchLatestWaWebVersion({}),
+    fetchBaileys: globalThis.__bridgeTestSocket ? null : () => fetchLatestBaileysVersion(),
+    memory: readVersionMemory(WA_VERSION_FILE),
+  });
+  const version = chosen.version;
+  const versionErrors = Object.keys(chosen.errors).length ? chosen.errors : null;
+  logger[chosen.source === 'waweb' || chosen.source === 'baileys' ? 'info' : 'warn'](
     {
       phone,
       wa_web_version: version.join('.'),
-      source: versionSource,
+      source: chosen.source,
       baileys_pkg_version: BAILEYS_PKG_VERSION,
-      ...(versionError ? { error: versionError } : {}),
+      ...(versionErrors ? { errors: versionErrors } : {}),
     },
     'wa_version_selected'
   );
@@ -2960,6 +2958,8 @@ async function buildSocket(s, phone, { forceReset } = {}) {
       setStatus(s, 'connected', { lastError: null, pairingCode: null });
       // Reset reconnect attempt counter on every successful open.
       s.reconnectAttempts = 0;
+      // The version it connected with is the one to fall back on (waVersion.js).
+      try { noteGoodVersion(WA_VERSION_FILE, version); } catch (err) { logger.warn({ phone, err: err?.message }, 'wa_version_note_failed'); }
       // Not "מחובר/ת" to the drivers (markOffline).
       void markOffline(sock, phone);
     }
@@ -2989,13 +2989,23 @@ async function buildSocket(s, phone, { forceReset } = {}) {
         s.reconnectAttempts = attempts;
         setStatus(s, 'connecting', { lastError: `${code ?? '?'}: ${msg}` });
         await destroySocket(s);
-        if (attempts > 20) {
-          // Give up after ~10 minutes of failed retries — surface clearly.
+        // 405: WhatsApp refuses the VERSION this number presented — remembered,
+        // so the next try presents another one (waVersion.js).
+        if (code === 405) {
+          try {
+            if (noteRejectedVersion(WA_VERSION_FILE, version)) logger.error({ phone, wa_web_version: version.join('.') }, 'wa_version_refused');
+          } catch (err) { logger.warn({ phone, err: err?.message }, 'wa_version_note_failed'); }
+        }
+        if (attempts > QUICK_RECONNECTS) {
+          // After ~10 minutes of failed tries it is said clearly ("failed") — and,
+          // since 2026-12-06, the number is NOT left for dead: it tries again every
+          // two minutes, then every ten. Before, try 21 was the last, and all four
+          // numbers stayed down for hours over a fault that was not theirs.
+          // 403: WhatsApp forbids the account itself — that one is left as it was.
           setStatus(s, 'failed', {
             lastError: `reconnect gave up after ${attempts} attempts: ${msg}`,
           });
-          s.reconnectAttempts = 0;
-          return;
+          if (code === 403) { s.reconnectAttempts = 0; return; }
         }
         // Exponential-ish backoff: 2s, 4s, 8s, 16s, 30s cap.
         // The first try at once (was 2 s) when the socket that closed had been up
@@ -3003,7 +3013,7 @@ async function buildSocket(s, phone, { forceReset } = {}) {
         // socket that closed right after it opened, and the tries after the
         // first, back off as before.
         const wasStable = Date.now() - (s.health?.since || 0) > 60_000;
-        const delay = attempts === 1 && wasStable ? 300 : Math.min(30_000, 2_000 * Math.pow(2, Math.min(attempts - 1, 4)));
+        const delay = reconnectDelayMs(attempts, wasStable);
         logger.warn({ phone, attempts, delayMs: delay, code, msg }, 'reconnect_scheduled');
         s.reconnectTimer = setTimeout(() => {
           s.reconnectTimer = null;
