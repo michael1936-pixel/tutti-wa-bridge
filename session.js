@@ -63,6 +63,7 @@ import { quotedOf, messageWords, innerMessage } from './quoted.js';
 import { makeInbox, inboxMode, inboxKind, outcomeOf } from './inbox.js';
 import { makeRestricted, restrictedNote, withRestrictedNote, RESTRICTED_KIND } from './restricted.js';
 import { keepPairing, dropKept } from './keptPairing.js';
+import { makeBacklogTally, staleGroupMessage, staleSkipMs } from './staleBacklog.js';
 import { chooseWaVersion, noteGoodVersion, noteRejectedVersion, readVersionMemory, reconnectDelayMs, QUICK_RECONNECTS } from './waVersion.js';
 import { baileysPatched } from './baileysPatch.js';
 import { countsAsStuck, kindsLine, makeQueryTrace } from './queryTrace.js';
@@ -239,7 +240,7 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'kept-pairing-2026-12-06';
+const BRIDGE_BUILD = 'stale-backlog-2026-12-06';
 
 /**
  * How old a held private message may be and still be passed on. 30 minutes until
@@ -258,6 +259,32 @@ export function isStatusJid(jid) {
 const STATUS_IGNORE = String(process.env.STATUS_IGNORE || '').toLowerCase() !== 'off';
 // Baileys' door (baileysPatch.js STATUS_EDITS): an ignored status gets a plain ack, not a nack.
 globalThis.__bridgeStatus = { plainAck: (jid) => STATUS_IGNORE && isStatusJid(jid) };
+
+// A held group post older than this is acknowledged undecrypted (staleBacklog.js;
+// baileysPatch.js BACKLOG_EDITS). STALE_GROUP_SKIP_MIN=off: everything is decrypted, as before.
+const STALE_GROUP_SKIP_MS = staleSkipMs(process.env.STALE_GROUP_SKIP_MIN);
+globalThis.__bridgeBacklog = {
+  skip: (node, me) => {
+    if (!STALE_GROUP_SKIP_MS) return false;
+    const now = Date.now();
+    if (!staleGroupMessage(node, { now, maxAgeMs: STALE_GROUP_SKIP_MS, isOwn: (p) => isOwnParticipant(p, me) })) return false;
+    // Counted on the number it came to: heard, though not read (the silence watchdog; stale_backlog_skipped).
+    const s = sessions.get(String(me?.id ?? '').split('@')[0].split(':')[0]);
+    if (s) {
+      s.inboundEvents = (s.inboundEvents || 0) + 1;
+      s.lastInboundEventAt = now;
+      (s.backlog = s.backlog || makeBacklogTally()).note(Math.round(now / 1000 - Number(node.attrs.t)));
+    }
+    return true;
+  },
+};
+// Every ten seconds, while any were skipped: how many, how old, how fast.
+setInterval(() => {
+  for (const s of sessions.values()) {
+    const said = s.backlog?.take();
+    if (said) logger.info({ phone: s.phone, ...said, olderThanMin: STALE_GROUP_SKIP_MS / 60_000 }, 'stale_backlog_skipped');
+  }
+}, 10_000).unref?.();
 
 /** A message's own time, in ms (Baileys gives a number or a protobuf Long). */
 /** The kinds a message is made of (its keys, through wrappers), never its content. */
@@ -1668,7 +1695,7 @@ function traceConnectFrames(s, sock) {
   setTimeout(() => {
 
     if (s.sock !== sock) return;
-    logger.info({ phone: s.phone, counts, last, heard: s.inboundEvents || 0, statusIgnored: s.statusIgnored || 0, statusAcked: s.statusAcked || 0 }, 'connect_frames_summary');
+    logger.info({ phone: s.phone, counts, last, heard: s.inboundEvents || 0, statusIgnored: s.statusIgnored || 0, statusAcked: s.statusAcked || 0, staleSkipped: s.backlog?.total() || 0 }, 'connect_frames_summary');
   }, CONNECT_TRACE.windowMs).unref?.();
 }
 
@@ -3794,6 +3821,8 @@ export function snapshotOf(phone) {
     // Statuses (stories) acknowledged at the door, unread (2026-12-02).
     statusIgnored: s.statusIgnored || 0,
     statusAcked: s.statusAcked || 0,
+    // Held group posts acknowledged undecrypted (staleBacklog.js).
+    staleSkipped: s.backlog?.total() || 0,
     unknownAcked: s.unknownAcked || 0,
     // The inbox journal: what came, what the server answered for, what is open.
     inbox: s.inbox ? { mode: INBOX_MODE, ...s.inbox.stats() } : null,

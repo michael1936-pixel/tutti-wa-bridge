@@ -46,7 +46,7 @@ import {
   heartbeatStale,
   SILENCE_DEFAULTS,
 } from './watchdog.js';
-import { applyBaileysPatch, applyQueryTracePatch, applyStatusAckPatch } from './baileysPatch.js';
+import { applyBacklogPatch, applyBaileysPatch, applyQueryTracePatch, applyStatusAckPatch } from './baileysPatch.js';
 import { parseMode } from './retryMode.js';
 import { parseGroupLimit } from './retryGuard.js';
 import { makeFeedPacker, feedPosters, feedUrls } from './feedPack.js';
@@ -129,6 +129,8 @@ let RETRY_PATCH = { state: 'not_run' };
 // The query trace's own patch (queryTrace.js): applied | already | mismatch | version | error.
 let QUERY_PATCH = { state: 'not_run' };
 let STATUS_PATCH = { state: 'not_run' };
+// A held group post nobody will read gets a plain ack, undecrypted (staleBacklog.js).
+let BACKLOG_PATCH = { state: 'not_run' };
 // The retry patch's mode, kept for the numbers' processes (session.js reads it at start).
 const RETRY_MODE_FILE = path.join(process.env.AUTH_DIR || '/data', 'retry-mode.json');
 function storedRetryMode() {
@@ -572,6 +574,7 @@ app.get('/diag', (_req, res) => {
     baileys_retry_patch: RETRY_PATCH.state,
     baileys_query_trace: QUERY_PATCH.state,
     baileys_status_ack: STATUS_PATCH.state,
+    baileys_stale_backlog: BACKLOG_PATCH.state,
     retry_mode: storedRetryMode(),
     retry_group_per_minute: storedGroupLimit(),
     retry_forget_refused: storedForgetRefused(),
@@ -862,6 +865,9 @@ async function main() {
   // A status (story) answered with a plain ack, not an error (statuses are ignored at the door).
   STATUS_PATCH = applyStatusAckPatch(__dirname);
   logger[STATUS_PATCH.state === 'applied' || STATUS_PATCH.state === 'already' ? 'info' : 'warn'](STATUS_PATCH, 'baileys_status_ack');
+  // What WhatsApp held while a number was away and nobody will read is not decrypted (staleBacklog.js).
+  BACKLOG_PATCH = applyBacklogPatch(__dirname);
+  logger[BACKLOG_PATCH.state === 'applied' || BACKLOG_PATCH.state === 'already' ? 'info' : 'warn'](BACKLOG_PATCH, 'baileys_stale_backlog');
   if (!ISOLATED) {
     // libsignal runs in this process then: its console lines are counted here (signalNoise.js).
     if (signalFilterOn()) {

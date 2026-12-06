@@ -312,6 +312,56 @@ export function applyStatusAckPatch(root = HERE) {
   }
 }
 
+// ---- A held group post nobody will read is not decrypted (2026-12-06) --------------
+// After four hours away a busy number decrypted ~26,000 held group posts, ~8 a
+// second, for 53 minutes - and the bridge drops every held group post
+// (staleBacklog.js tells the whole hour). At the top of Baileys' handleMessage the
+// bridge is asked (globalThis.__bridgeBacklog.skip): a stanza it calls stale gets a
+// plain ack - what a status gets - and nothing else happens to it. Its own mark: a
+// miss here leaves Baileys decrypting everything, as before.
+export const BACKLOG_MARK = 'bridge-patch:stale-backlog';
+export const BACKLOG_EDITS = {
+  [RECV]: [
+    {
+      name: 'stale_group_post_plain_ack',
+      find: /const handleMessage = async \(node\) => \{\s*const encNode = getBinaryNodeChild\(node, 'enc'\);/g,
+      put: [
+        'const handleMessage = async (node) => {',
+        `        let bridgeStale = false; /* ${BACKLOG_MARK} */`,
+        '        try {',
+        '            bridgeStale = !!globalThis.__bridgeBacklog?.skip?.(node, authState.creds.me);',
+        '        }',
+        '        catch (_) {',
+        '            bridgeStale = false;',
+        '        }',
+        '        if (bridgeStale) {',
+        '            await sendMessageAck(node);',
+        '            return;',
+        '        }',
+        "        const encNode = getBinaryNodeChild(node, 'enc');",
+      ].join('\n'),
+    },
+  ],
+};
+
+/** The stale backlog's door in the installed Baileys. Never throws; never touches the other patches. */
+export function applyBacklogPatch(root = HERE) {
+  try {
+    const dir = path.join(root, 'node_modules', 'baileys');
+    const version = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version;
+    if (version !== PATCH_VERSION) return { state: 'version', version };
+    const target = path.join(dir, RECV);
+    const r = patchSource(fs.readFileSync(target, 'utf8'), BACKLOG_EDITS[RECV], BACKLOG_MARK);
+    if (r.state !== 'applied') return { state: r.state, ...(r.edit ? { edit: r.edit, hits: r.hits } : {}) };
+    const tmp = `${target}.bridge-backlog.tmp`;
+    fs.writeFileSync(tmp, r.out, 'utf8');
+    fs.renameSync(tmp, target);
+    return { state: 'applied' };
+  } catch (err) {
+    return { state: 'error', error: err?.message || String(err) };
+  }
+}
+
 /** Is the installed Baileys patched? (read by session.js at load) */
 export function baileysPatched(root = HERE) {
   try {
