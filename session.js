@@ -70,7 +70,7 @@ import { countsAsStuck, kindsLine, makeQueryTrace } from './queryTrace.js';
 import { PICTURE, makePictureGate, readPicture } from './pictureGate.js';
 import { hasMembers, makeAloneReader, withKeptMembers } from './sendGroups.js';
 import {
-  parseMode, forgetAsker, forgetAskers, makeRefusedAskers, makeHealer, userOf, makeUndecryptable, makeRetryStats, makeAskerProbe, makePostKeys, makeChangedMembers, forgetEverywhere, makeOwnWatch, makeOwnTrace, guardLidLookup, makeBreather, breathingRepository, setInSlices, waitUntil, makeTtlCache,
+  parseMode, forgetAsker, forgetAskers, makeRefusedAskers, makeHealer, userOf, makeUndecryptable, makeRetryStats, makeAskerProbe, makePostKeys, makeChangedMembers, forgetEverywhere, makeOwnWatch, makeOwnTrace, isOthersPrivateChat, ownPhonePrivateReceipt, guardLidLookup, makeBreather, breathingRepository, setInSlices, waitUntil, makeTtlCache,
 } from './retryMode.js';
 
 // The station's number must never show "מחובר/ת" to the drivers: the bridge is
@@ -240,7 +240,7 @@ async function getCachedGroupMetadata(sock, jid) {
 // Surfaced via /diag and printed once on startup. Bump this string when you
 // redeploy a behavioral change so you can read the version straight from
 // Railway logs.
-const BRIDGE_BUILD = 'stale-backlog-2026-12-06';
+const BRIDGE_BUILD = 'own-private-watch-2026-12-08';
 
 /**
  * How old a held private message may be and still be passed on. 30 minutes until
@@ -515,6 +515,9 @@ async function flushChangedMembers(s) {
 // 2026-11-24): no receipt from his own devices 20 s after a group post -> the post
 // once more to his phone alone. Off: OWN_PHONE_WATCH=off.
 const OWN_PHONE_WATCH = String(process.env.OWN_PHONE_WATCH || 'on').toLowerCase() !== 'off';
+// ... and the private answers of ours too (retryMode.js isOthersPrivateChat, 2026-12-08: his
+// phone showed «בהמתנה להודעה זו» on the bot's answers to a driver). Off: OWN_PRIVATE_WATCH=off.
+const OWN_PRIVATE_WATCH = OWN_PHONE_WATCH && String(process.env.OWN_PRIVATE_WATCH || 'on').toLowerCase() !== 'off';
 // The trace of his own phone, post by post (retryMode.js makeOwnTrace, 2026-11-25): which of
 // his devices each post listed and carried the key to, and the raw receipts device by device.
 // Sends nothing. Off: OWN_TRACE=off.
@@ -953,6 +956,11 @@ function rememberOutgoing(phone, id, content, jid) {
   // jid: the group a refused asker is forgotten in (flushRefusedAskers).
   m.set(id, { content, ts: Date.now(), group: String(jid || '').endsWith('@g.us'), jid: String(jid || '') });
   noteOwnForNextPost(phone, jid);
+  // A private answer of ours: its copy must reach his own phone too (makeOwnWatch, OWN_PRIVATE_WATCH).
+  if (OWN_PRIVATE_WATCH) {
+    const s = sessions.get(phone);
+    if (s && isOthersPrivateChat(jid, s.sock?.authState?.creds?.me)) (s.ownWatch = s.ownWatch || makeOwnWatch()).expect(id, String(jid));
+  }
   // Evict oldest entries past the limit (Map preserves insertion order).
   while (m.size > OUTGOING_CACHE_LIMIT) {
     const oldestKey = m.keys().next().value;
@@ -3137,6 +3145,14 @@ async function buildSocket(s, phone, { forceReset } = {}) {
   // Bad-acks / phash errors arrive as message-receipt.update too. These are
   // strong signals that the recipient could not decrypt — bump the same
   // retry counter so we converge to assertSessions.
+  // His phone's receipt for a private answer of ours (raw: Baileys hands it on as a status
+  // of the driver's chat, without saying which of our devices sent it).
+  if (OWN_PRIVATE_WATCH) sock.ws.on('CB:receipt', (node) => {
+    try {
+      if (!s.ownWatch) return;
+      for (const id of ownPhonePrivateReceipt(node, sock.authState?.creds?.me)) s.ownWatch.delivered(id);
+    } catch (_) { /* a watch never stops a receipt */ }
+  });
   // His own devices' raw receipts for our group posts, device by device (makeOwnTrace, 2026-11-25):
   // Baileys' message-receipt.update names the user only, so his computer's receipt looked like his phone's.
   if (OWN_TRACE) sock.ws.on('CB:receipt', (node) => {
@@ -3799,7 +3815,7 @@ export function snapshotOf(phone) {
       // Members whose identity or devices changed, forgotten in every group (2026-11-24).
       changed: s.changedMembers ? { ...s.changedMembers.stats(), on: CHANGED_MEMBERS } : { on: CHANGED_MEMBERS },
       // His own phone: posts that got no receipt from it in 20 s, sent again to it alone (2026-11-24).
-      ownWatch: s.ownWatch ? { ...s.ownWatch.stats(), on: OWN_PHONE_WATCH } : { on: OWN_PHONE_WATCH },
+      ownWatch: s.ownWatch ? { ...s.ownWatch.stats(), on: OWN_PHONE_WATCH, privateOn: OWN_PRIVATE_WATCH } : { on: OWN_PHONE_WATCH, privateOn: OWN_PRIVATE_WATCH },
       // His own phone, post by post: listed / keyed under which name, raw receipts per device (2026-11-25).
       ownTrace: s.ownTrace ? { ...s.ownTrace.stats(), on: OWN_TRACE } : { on: OWN_TRACE },
       // Which questions to WhatsApp go unanswered (2026-11-28).

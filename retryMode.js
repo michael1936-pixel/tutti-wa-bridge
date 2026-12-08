@@ -710,9 +710,10 @@ export function makeOwnWatch({ waitMs = 20_000, maxAgeMs = 5 * 60_000, perMinute
   return {
     /** A group post of ours went out. */
     expect(msgId, group) {
-      if (!msgId) return;
+      if (!msgId || posts.has(msgId)) return; // a send is remembered twice (before and after): watched once
       posts.set(msgId, { at: now(), group: String(group || ''), delivered: false, resent: false });
       stat.posts += 1;
+      if (!String(group || '').endsWith('@g.us')) stat.private = (stat.private || 0) + 1;
       if (posts.size > max) for (const k of posts.keys()) { posts.delete(k); if (posts.size <= max * 0.9) break; }
     },
     /** A receipt from one of our own devices for this post. */
@@ -762,6 +763,47 @@ export function makeOwnWatch({ waitMs = 20_000, maxAgeMs = 5 * 60_000, perMinute
     resetDone(why) { stat.resets += 1; stat[`reset_${why}`] = (stat[`reset_${why}`] || 0) + 1; resetAt = now(); stat.streak = 0; },
     stats: () => ({ ...stat, watching: [...posts.values()].filter((p) => !p.delivered && !p.resent).length }),
   };
+}
+
+// ---- ... and every private answer of ours too (2026-12-08) ---------------------
+// Michael's phone showed «בהמתנה להודעה זו» on the bot's private answers to a
+// driver («למה זה שוב קורה?», 23:36). Each private message of ours goes out with a
+// copy to the number's own phone (deviceSentMessage), on the same private session
+// with it - but only group posts were watched, so a broken session with his phone
+// was found only if group posts happened to fail three times in a row. Now the
+// private answers are watched the same way (OWN_PRIVATE_WATCH): no receipt from his
+// phone in 20 s -> the copy again to his phone alone; three misses in a row -> a
+// fresh session with it.
+
+/** A private chat with someone else (not a group, a broadcast, a channel or ourselves). */
+export function isOthersPrivateChat(jid, me) {
+  const j = String(jid ?? '');
+  if (!j.endsWith('@s.whatsapp.net') && !j.endsWith('@lid')) return false;
+  const user = (x) => String(x ?? '').split('@')[0].split(':')[0].split('_')[0];
+  return ![me?.id, me?.lid].some((m) => m && user(m) === user(j));
+}
+
+/**
+ * The message ids his PHONE (device 0 of our own user) says it received, from a raw
+ * <receipt> of a private chat (it names the chat as `recipient`; type "sender" or
+ * none). A retry receipt is no receipt: it could not read it. Anything else -> [].
+ */
+export function ownPhonePrivateReceipt(node, me) {
+  const a = node?.attrs || {};
+  if (node?.tag !== 'receipt' || !isOthersPrivateChat(a.recipient, me)) return [];
+  if (a.type === 'retry' || a.type === 'error') return [];
+  const who = String(a.participant || a.from || '');
+  const user = (x) => String(x ?? '').split('@')[0].split(':')[0].split('_')[0];
+  if (!who || ![me?.id, me?.lid].some((m) => m && user(m) === user(who))) return [];
+  const local = who.split('@')[0];
+  const device = local.includes(':') ? local.split(':')[1] : '0';
+  if (device !== '0') return []; // his computer or another linked device: not his phone
+  const ids = [a.id];
+  for (const kid of Array.isArray(node.content) ? node.content : []) {
+    if (kid?.tag !== 'list' || !Array.isArray(kid.content)) continue;
+    for (const item of kid.content) if (item?.attrs?.id) ids.push(item.attrs.id);
+  }
+  return ids.filter(Boolean).map(String);
 }
 
 /**
